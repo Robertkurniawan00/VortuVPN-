@@ -36,12 +36,14 @@ MIIB
 		"block-outside-dns",
 		"block-ipv6",
 		"management 127.0.0.1 17505",
-		"management-hold",
 		"dhcp-option DNS 1.1.1.1",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("expected sanitized config to contain %q:\n%s", want, out)
 		}
+	}
+	if strings.Contains(out, "management-hold") {
+		t.Fatalf("management-hold must not be injected (causes OpenVPN 2.6 startup hold race):\n%s", out)
 	}
 }
 

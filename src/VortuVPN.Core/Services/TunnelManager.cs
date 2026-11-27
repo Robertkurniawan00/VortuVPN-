@@ -376,7 +376,20 @@ public sealed class TunnelManager : IAsyncDisposable
                     p.LastLatencyMs = hs.Reachable ? Math.Max(1.0, Math.Round(hs.LatencyMs, 0)) : null;
                     return p;
                 }
-                p.LastLatencyMs = await MeasureEndpointLatencyAsync(p.Endpoint, p.IsOpenVpn, ct).ConfigureAwait(false);
+                if (p.IsOpenVpn)
+                {
+                    bool isTcpOvpn = p.OvpnConfig.Contains("proto tcp", StringComparison.OrdinalIgnoreCase);
+                    if (isTcpOvpn)
+                    {
+                        p.LastLatencyMs = await VpnGateDirectoryService.ProbeOpenVpnTcpDaemonAsync(p.Endpoint, p.OvpnConfig, 1800, ct).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        p.LastLatencyMs = await MeasureEndpointLatencyAsync(p.Endpoint, preferTcpPort: false, ct).ConfigureAwait(false);
+                    }
+                    return p;
+                }
+                p.LastLatencyMs = await MeasureEndpointLatencyAsync(p.Endpoint, preferTcpPort: false, ct).ConfigureAwait(false);
                 return p;
             }
             catch
@@ -393,7 +406,7 @@ public sealed class TunnelManager : IAsyncDisposable
         return measured
             .Where(p => p.LastLatencyMs.HasValue)
             .OrderBy(p => p.LastLatencyMs!.Value)
-            .FirstOrDefault() ?? list[0];
+            .FirstOrDefault();
     }
 
     public static async Task<double?> MeasureEndpointLatencyAsync(string endpoint, bool preferTcpPort = false, CancellationToken ct = default)

@@ -141,6 +141,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         _ = SyncProtectionOnStartupAsync();
         _ = StartTelemetryLoopAsync(_cts.Token);
         _ = RefreshPublicIpAsync();
+        _ = VerifySavedNodesOnStartupAsync(_cts.Token);
     }
 
     public AsyncRelayCommand ConnectToggleCommand { get; }
@@ -538,17 +539,19 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                 _ = RefreshPublicIpAsync();
             }
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (_connectAttemptCts?.IsCancellationRequested == true || _disposed)
         {
             // Cancelled cleanly by disconnect or shutdown
         }
         catch (Exception ex)
         {
             if (_connectAttemptCts?.IsCancellationRequested == true || _disposed) return;
-            _lastErrorText = ex.Message;
+            _lastErrorText = ex is OperationCanceledException
+                ? "Connection timed out waiting for tunnel core response."
+                : ex.Message;
             TunnelState = "Error";
             OnPropertyChanged(nameof(HeroSubText));
-            AppendLog($"[error] {ex.Message}");
+            AppendLog($"[error] {_lastErrorText}");
         }
         finally
         {
@@ -853,16 +856,97 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         }
     }
 
+    private static bool IsPublicAutoRelay(VpnProfile p) =>
+        p.IsOpenVpn &&
+        (p.OvpnConfig.Contains("opengw.net", StringComparison.OrdinalIgnoreCase) ||
+         p.OvpnConfig.Contains("VPNGate", StringComparison.OrdinalIgnoreCase) ||
+         p.OvpnConfig.Contains("SoftEther", StringComparison.OrdinalIgnoreCase));
+
+    private int PruneDeadPublicRelays()
+    {
+        var toRemove = Profiles
+            .Where(p => IsPublicAutoRelay(p) && !p.LastLatencyMs.HasValue && !ReferenceEquals(p, _tunnel.ActiveProfile))
+            .ToList();
+        foreach (var dead in toRemove)
+        {
+            Profiles.Remove(dead);
+        }
+        return toRemove.Count;
+    }
+
+    private async Task VerifySavedNodesOnStartupAsync(CancellationToken ct)
+    {
+        try
+        {
+            await Task.Delay(1500, ct).ConfigureAwait(false);
+            if (_disposed || IsConnected || IsConnecting || IsBusy || Profiles.Count == 0) return;
+
+            var snapshot = Profiles.ToList();
+            var best = await _tunnel.RaceFastestProfileAsync(snapshot, ct).ConfigureAwait(false);
+            if (_disposed || ct.IsCancellationRequested) return;
+
+            var disp = System.Windows.Application.Current?.Dispatcher;
+            if (disp is null) return;
+            await disp.InvokeAsync(() =>
+            {
+                if (_disposed || IsConnected || IsConnecting) return;
+                int pruned = PruneDeadPublicRelays();
+                var sorted = Profiles.OrderBy(x => x.LastLatencyMs ?? double.MaxValue).ToList();
+                for (int targetIdx = 0; targetIdx < sorted.Count; targetIdx++)
+                {
+                    int curIdx = Profiles.IndexOf(sorted[targetIdx]);
+                    if (curIdx >= 0 && curIdx != targetIdx)
+                    {
+                        Profiles.Move(curIdx, targetIdx);
+                    }
+                }
+                if (best is not null && Profiles.Contains(best))
+                {
+                    SelectedProfile = best;
+                }
+                else
+                {
+                    SelectedProfile = Profiles.FirstOrDefault();
+                }
+                _store.SaveAll(Profiles);
+                if (pruned > 0)
+                {
+                    AppendLog($"[health] Auto-pruned {pruned} offline/unreachable public relay(s); {Profiles.Count} verified node(s) ready.");
+                }
+            });
+        }
+        catch
+        {
+            // Non-fatal background check
+        }
+    }
+
     private async Task ProvisionOpenVpnFleetAsync()
     {
         EnterBusy();
         try
         {
-            AppendLog("Scanning live multi-country OpenVPN relays (TCP-verified across regions)...");
+            AppendLog("Scanning live multi-country OpenVPN relays (control-channel verified across regions)...");
             var relays = await VpnGateDirectoryService.FetchTopMultiCountryAsync(24);
+            var liveSet = new HashSet<string>(relays.Select(r => r.Endpoint), StringComparer.OrdinalIgnoreCase);
+
+            // Clear stale public OpenVPN relays that are no longer live before upserting verified relays
+            int removedStale = 0;
+            if (relays.Count > 0)
+            {
+                var stale = Profiles
+                    .Where(p => IsPublicAutoRelay(p) && !liveSet.Contains(p.Endpoint) && !ReferenceEquals(p, _tunnel.ActiveProfile))
+                    .ToList();
+                foreach (var s in stale)
+                {
+                    Profiles.Remove(s);
+                    removedStale++;
+                }
+            }
+
             int added = UpsertDiscoveredProfiles(relays);
-            AppendLog($"Fetched {relays.Count} verified multi-country OpenVPN relay(s) ({added} new).");
-            DiscoveryStatusText = $"Loaded {relays.Count} TCP-verified multi-country OpenVPN servers ({added} added).";
+            AppendLog($"Fetched {relays.Count} verified multi-country OpenVPN relay(s) ({added} new, {removedStale} stale removed).");
+            DiscoveryStatusText = $"Loaded {relays.Count} verified OpenVPN servers ({added} added, {removedStale} stale removed).";
         }
         catch (Exception ex)
         {
@@ -915,6 +999,8 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             AppendLog($"Racing {Profiles.Count} saved profile endpoint(s) for lowest latency...");
             var best = await _tunnel.RaceFastestProfileAsync(Profiles);
 
+            int pruned = PruneDeadPublicRelays();
+
             var sorted = Profiles
                 .OrderBy(x => x.LastLatencyMs ?? double.MaxValue)
                 .ToList();
@@ -930,7 +1016,13 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             if (best is not null && !IsConnected && !IsConnecting)
             {
                 SelectedProfile = Profiles.FirstOrDefault(p => p.Id == best.Id) ?? Profiles.FirstOrDefault();
-                AppendLog($"Fastest node selected: '{best.Name}' ({best.LatencyLabel}) -> {best.Endpoint}");
+                AppendLog($"Fastest node selected: '{best.Name}' ({best.LatencyLabel}) -> {best.Endpoint}" +
+                          (pruned > 0 ? $" ({pruned} dead relay removed)." : string.Empty));
+            }
+            else if (best is null)
+            {
+                SelectedProfile = Profiles.FirstOrDefault();
+                AppendLog($"[warn] No reachable nodes responded ({pruned} dead relay removed). Try 'Fetch OpenVPN' or 'WARP'.");
             }
             else if (previousId is not null)
             {

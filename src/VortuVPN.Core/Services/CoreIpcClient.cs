@@ -193,7 +193,7 @@ public sealed class CoreIpcClient : IDisposable
             ovpn_username = profile.Username,
             ovpn_password = profile.Password
         };
-        return CallAsync<TunnelStatus>("connect", paramsObj, 30000, ct);
+        return CallAsync<TunnelStatus>("connect", paramsObj, 45000, ct);
     }
 
     public Task<TunnelStatus> DisconnectAsync(CancellationToken ct = default)

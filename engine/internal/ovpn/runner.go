@@ -202,7 +202,6 @@ func SanitizeConfig(rawOvpn string, mgmtPort int, authFilePath string, hasLegacy
 	b.WriteString("connect-retry-max 2\n")
 	b.WriteString("resolv-retry 4\n")
 	b.WriteString(fmt.Sprintf("management 127.0.0.1 %d\n", mgmtPort))
-	b.WriteString("management-hold\n")
 
 	if authFilePath != "" {
 		b.WriteString(fmt.Sprintf("auth-user-pass %q\n", authFilePath))
@@ -228,8 +227,51 @@ func allocateFreeTCPPort() (int, error) {
 	return strconv.Atoi(portStr)
 }
 
+func hasEmbeddedClientCert(rawOvpn string) bool {
+	lower := strings.ToLower(rawOvpn)
+	return strings.Contains(lower, "<cert>") && strings.Contains(lower, "<key>")
+}
+
+var errAuthFailed = fmt.Errorf("Authentication failed: invalid credentials or certificate rejected by VPN server")
+
 // Start launches OpenVPN using Wintun, attaches to its management console, and waits until connected.
+// If authentication is rejected on a dual-capable VPNGate/SoftEther relay, it automatically retries once
+// with the alternate auth mode (certificate-only vs guest vpn/vpn credentials).
 func Start(rawOvpn, username, password string, dnsOverrides []string, bypassCIDRs []string, onExit func()) (*Runner, error) {
+	cleanUser := strings.NewReplacer("\r", "", "\n", "").Replace(strings.TrimSpace(username))
+	cleanPass := strings.NewReplacer("\r", "", "\n", "").Replace(password)
+
+	customCreds := cleanUser != "" && !strings.EqualFold(cleanUser, "vpn")
+	useUserPass := HasActiveAuthUserPass(rawOvpn) || cleanUser != "" || strings.TrimSpace(cleanPass) != ""
+
+	r, err := startAttempt(rawOvpn, cleanUser, cleanPass, useUserPass, dnsOverrides, bypassCIDRs, onExit)
+	if err == nil {
+		return r, nil
+	}
+
+	// Automatic auth-mode fallback for SoftEther / VPNGate relays whose server setting
+	// disagrees with the static .ovpn template (#auth-user-pass vs embedded client cert).
+	isAuthErr := err == errAuthFailed || strings.Contains(err.Error(), "AUTH_FAILED") || strings.Contains(err.Error(), "Authentication failed")
+	if isAuthErr && !customCreds {
+		altUseUserPass := !useUserPass
+		if altUseUserPass || hasEmbeddedClientCert(rawOvpn) {
+			log.Printf("[ovpn] primary auth mode (userpass=%v) rejected; retrying alternate mode (userpass=%v)...", useUserPass, altUseUserPass)
+			time.Sleep(1200 * time.Millisecond)
+			altUser, altPass := "", ""
+			if altUseUserPass {
+				altUser, altPass = "vpn", "vpn"
+			}
+			if r2, err2 := startAttempt(rawOvpn, altUser, altPass, altUseUserPass, dnsOverrides, bypassCIDRs, onExit); err2 == nil {
+				return r2, nil
+			} else {
+				return nil, err2
+			}
+		}
+	}
+	return nil, err
+}
+
+func startAttempt(rawOvpn, username, password string, useUserPass bool, dnsOverrides []string, bypassCIDRs []string, onExit func()) (*Runner, error) {
 	ovpnExe, err := FindOpenVpnBinary()
 	if err != nil {
 		return nil, err
@@ -250,16 +292,13 @@ func Start(rawOvpn, username, password string, dnsOverrides []string, bypassCIDR
 
 	cleanUser := strings.NewReplacer("\r", "", "\n", "").Replace(strings.TrimSpace(username))
 	cleanPass := strings.NewReplacer("\r", "", "\n", "").Replace(password)
-
-	needsAuth := HasActiveAuthUserPass(rawOvpn) || cleanUser != "" || strings.TrimSpace(cleanPass) != ""
-	if needsAuth && cleanUser == "" && strings.TrimSpace(cleanPass) == "" {
-		// Default to standard VPNGate / SoftEther guest credentials if active auth-user-pass is requested
+	if useUserPass && cleanUser == "" && strings.TrimSpace(cleanPass) == "" {
 		cleanUser = "vpn"
 		cleanPass = "vpn"
 	}
 
 	authPath := ""
-	if needsAuth && (cleanUser != "" || strings.TrimSpace(cleanPass) != "") {
+	if useUserPass && (cleanUser != "" || strings.TrimSpace(cleanPass) != "") {
 		authPath = filepath.Join(tmpDir, "auth.txt")
 		authContent := cleanUser + "\n" + cleanPass + "\n"
 		if err := os.WriteFile(authPath, []byte(authContent), 0o600); err != nil {
@@ -389,7 +428,7 @@ func Start(rawOvpn, username, password string, dnsOverrides []string, bypassCIDR
 			_ = r.wintunAdapter.Close()
 			r.wintunAdapter = nil
 		}
-		if r.stats.State == "Connecting" {
+		if strings.HasPrefix(r.stats.State, "Connecting") {
 			r.stats.State = "Error"
 			if r.stats.LastError == "" {
 				r.stats.LastError = "openvpn process exited before connecting"
@@ -433,12 +472,15 @@ func Start(rawOvpn, username, password string, dnsOverrides []string, bypassCIDR
 
 	go r.readManagementLoop(mgmtConn, signalOnce)
 
-	_, _ = fmt.Fprintf(mgmtConn, "state on\r\nbytecount 1\r\nhold release\r\n")
+	_, _ = fmt.Fprintf(mgmtConn, "state on\r\nbytecount 1\r\nstate\r\n")
 
 	select {
 	case res := <-connectedCh:
 		if res != "OK" {
 			_ = r.Stop()
+			if res == errAuthFailed.Error() {
+				return nil, errAuthFailed
+			}
 			return nil, fmt.Errorf("%s", res)
 		}
 	case <-r.doneCh:
@@ -448,9 +490,10 @@ func Start(rawOvpn, username, password string, dnsOverrides []string, bypassCIDR
 			msg = "openvpn disconnected during handshake"
 		}
 		return nil, fmt.Errorf("%s", msg)
-	case <-time.After(35 * time.Second):
+	case <-time.After(16 * time.Second):
+		curSt := r.Stats().State
 		_ = r.Stop()
-		return nil, fmt.Errorf("OpenVPN connection timed out after 35s")
+		return nil, fmt.Errorf("OpenVPN connection timed out after 16s (%s)", curSt)
 	}
 
 	st := r.Stats()
@@ -459,53 +502,62 @@ func Start(rawOvpn, username, password string, dnsOverrides []string, bypassCIDR
 	return r, nil
 }
 
+func (r *Runner) handleStateLine(rawState string, signalOnce func(string)) {
+	parts := strings.Split(rawState, ",")
+	if len(parts) < 2 {
+		return
+	}
+	stateName := parts[1]
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	switch stateName {
+	case "CONNECTED":
+		statusWord := ""
+		if len(parts) >= 3 {
+			statusWord = parts[2]
+		}
+		if statusWord == "SUCCESS" || statusWord == "" {
+			r.stats.State = "Connected"
+			r.stats.ConnectedSinceUnix = time.Now().Unix()
+			if len(parts) >= 4 && parts[3] != "" {
+				r.stats.TunnelIPv4 = parts[3] + "/32"
+			}
+			if len(parts) >= 5 && parts[4] != "" {
+				r.stats.RemoteIP = parts[4]
+			}
+			signalOnce("OK")
+		}
+	case "EXITING":
+		reason := "exiting"
+		if len(parts) >= 3 {
+			reason = parts[2]
+		}
+		if strings.HasPrefix(r.stats.State, "Connecting") {
+			r.stats.State = "Error"
+			r.stats.LastError = "OpenVPN exiting: " + reason
+			signalOnce(r.stats.LastError)
+		}
+	case "RECONNECTING":
+		reason := "reconnecting"
+		if len(parts) >= 3 {
+			reason = parts[2]
+		}
+		r.stats.LastError = "Reconnecting: " + reason
+	case "WAIT", "TCP_CONNECT", "AUTH", "GET_CONFIG", "ASSIGN_IP", "ADD_ROUTES":
+		r.stats.State = "Connecting (" + stateName + ")"
+	}
+}
+
 func (r *Runner) readManagementLoop(conn net.Conn, signalOnce func(string)) {
 	sc := bufio.NewScanner(conn)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
-		if strings.HasPrefix(line, ">STATE:") {
-			parts := strings.Split(strings.TrimPrefix(line, ">STATE:"), ",")
-			if len(parts) >= 2 {
-				stateName := parts[1]
-				r.mu.Lock()
-				switch stateName {
-				case "CONNECTED":
-					statusWord := ""
-					if len(parts) >= 3 {
-						statusWord = parts[2]
-					}
-					if statusWord == "SUCCESS" || statusWord == "" {
-						r.stats.State = "Connected"
-						r.stats.ConnectedSinceUnix = time.Now().Unix()
-						if len(parts) >= 4 && parts[3] != "" {
-							r.stats.TunnelIPv4 = parts[3] + "/32"
-						}
-						if len(parts) >= 5 && parts[4] != "" {
-							r.stats.RemoteIP = parts[4]
-						}
-						signalOnce("OK")
-					}
-				case "EXITING":
-					reason := "exiting"
-					if len(parts) >= 3 {
-						reason = parts[2]
-					}
-					if r.stats.State == "Connecting" {
-						r.stats.State = "Error"
-						r.stats.LastError = "OpenVPN exiting: " + reason
-						signalOnce(r.stats.LastError)
-					}
-				case "RECONNECTING":
-					reason := "reconnecting"
-					if len(parts) >= 3 {
-						reason = parts[2]
-					}
-					r.stats.LastError = "Reconnecting: " + reason
-				case "WAIT", "TCP_CONNECT", "AUTH", "GET_CONFIG", "ASSIGN_IP":
-					r.stats.State = "Connecting (" + stateName + ")"
-				}
-				r.mu.Unlock()
-			}
+		if strings.HasPrefix(line, ">HOLD:") {
+			_, _ = fmt.Fprintf(conn, "hold release\r\n")
+		} else if strings.HasPrefix(line, ">STATE:") {
+			r.handleStateLine(strings.TrimPrefix(line, ">STATE:"), signalOnce)
+		} else if len(line) > 0 && line[0] >= '0' && line[0] <= '9' && strings.Contains(line, ",") {
+			r.handleStateLine(line, signalOnce)
 		} else if strings.HasPrefix(line, ">BYTECOUNT:") {
 			vals := strings.Split(strings.TrimPrefix(line, ">BYTECOUNT:"), ",")
 			if len(vals) == 2 {

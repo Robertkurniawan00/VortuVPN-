@@ -98,7 +98,7 @@ public static partial class InternetConfigDiscoveryService
                     bool isTcpOvpn = profile.OvpnConfig.Contains("proto tcp", StringComparison.OrdinalIgnoreCase);
                     if (isTcpOvpn)
                     {
-                        double? rtt = await VpnGateDirectoryService.ProbeTcpEndpointAsync(profile.Endpoint, 1500, ct).ConfigureAwait(false);
+                        double? rtt = await VpnGateDirectoryService.ProbeOpenVpnTcpDaemonAsync(profile.Endpoint, profile.OvpnConfig, 1800, ct).ConfigureAwait(false);
                         if (!rtt.HasValue) return (Keep: false, Profile: profile);
                         profile.LastLatencyMs = rtt.Value;
                         return (Keep: true, Profile: profile);

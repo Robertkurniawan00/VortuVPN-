@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Net.Http;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 using VortuVPN.Core.Models;
 
@@ -109,7 +110,7 @@ public static class VpnGateDirectoryService
             {
                 if (item.IsTcp)
                 {
-                    double? rtt = await ProbeTcpEndpointAsync(item.Profile.Endpoint, 1500, ct).ConfigureAwait(false);
+                    double? rtt = await ProbeOpenVpnTcpDaemonAsync(item.Profile.Endpoint, item.Profile.OvpnConfig, 1800, ct).ConfigureAwait(false);
                     if (!rtt.HasValue) return (Keep: false, Item: item);
                     item.Profile.LastLatencyMs = rtt.Value;
                     return (Keep: true, Item: item);
@@ -140,6 +141,71 @@ public static class VpnGateDirectoryService
         }
 
         return selected;
+    }
+
+    public static async Task<double?> ProbeOpenVpnTcpDaemonAsync(
+        string endpoint,
+        string ovpnConfig = "",
+        int timeoutMs = 1800,
+        CancellationToken ct = default)
+    {
+        if (!string.IsNullOrEmpty(ovpnConfig) &&
+            (ovpnConfig.Contains("tls-auth", StringComparison.OrdinalIgnoreCase) ||
+             ovpnConfig.Contains("tls-crypt", StringComparison.OrdinalIgnoreCase)))
+        {
+            return await ProbeTcpEndpointAsync(endpoint, timeoutMs, ct).ConfigureAwait(false);
+        }
+
+        int colon = endpoint.LastIndexOf(':');
+        if (colon <= 0) return null;
+        string host = endpoint[..colon].Trim('[', ']');
+        if (!int.TryParse(endpoint[(colon + 1)..], out int port) || port <= 0) return null;
+
+        try
+        {
+            using var tcp = new TcpClient();
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            linked.CancelAfter(timeoutMs);
+
+            var sw = Stopwatch.StartNew();
+            await tcp.ConnectAsync(host, port, linked.Token).ConfigureAwait(false);
+            sw.Stop();
+            double connectRttMs = Math.Max(1.0, Math.Round(sw.Elapsed.TotalMilliseconds, 0));
+
+            // Send OpenVPN TCP P_CONTROL_HARD_RESET_CLIENT_V2 (opcode 7 = 0x38) and verify server replies with SERVER_V2 (opcode 8).
+            // Filters out non-OpenVPN port 443 services (e.g. nginx/HTTPS) and stalled/dead OpenVPN daemons.
+            byte[] frame = new byte[16];
+            frame[0] = 0x00;
+            frame[1] = 0x0E; // 14-byte OpenVPN payload
+            frame[2] = 0x38; // P_CONTROL_HARD_RESET_CLIENT_V2 (7 << 3)
+            RandomNumberGenerator.Fill(frame.AsSpan(3, 8));
+
+            var stream = tcp.GetStream();
+            await stream.WriteAsync(frame, linked.Token).ConfigureAwait(false);
+            await stream.FlushAsync(linked.Token).ConfigureAwait(false);
+
+            byte[] hdr = new byte[2];
+            int readHdr = 0;
+            while (readHdr < 2)
+            {
+                int n = await stream.ReadAsync(hdr.AsMemory(readHdr, 2 - readHdr), linked.Token).ConfigureAwait(false);
+                if (n <= 0) return null;
+                readHdr += n;
+            }
+            int pktLen = (hdr[0] << 8) | hdr[1];
+            if (pktLen < 1 || pktLen > 4096) return null;
+
+            byte[] firstByte = new byte[1];
+            int got = await stream.ReadAsync(firstByte, linked.Token).ConfigureAwait(false);
+            if (got <= 0) return null;
+
+            int opcode = firstByte[0] >> 3;
+            return opcode == 8 ? connectRttMs : null; // P_CONTROL_HARD_RESET_SERVER_V2
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     public static async Task<double?> ProbeTcpEndpointAsync(string endpoint, int timeoutMs = 1200, CancellationToken ct = default)
