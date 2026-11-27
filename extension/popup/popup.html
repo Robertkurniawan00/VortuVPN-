@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>VortuVPN</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="app-container">
+    <!-- Clean Minimal Header -->
+    <header class="header">
+      <div class="logo-box">
+        <img src="../icons/icon-48.png" alt="VortuVPN" class="logo-img">
+        <span class="brand-title">VortuVPN</span>
+      </div>
+      <div id="statusBadge" class="status-badge disconnected">Off</div>
+    </header>
+
+    <!-- Power Hero -->
+    <main class="hero">
+      <button id="btnToggleConnect" class="power-button" title="Toggle Proxy">
+        <svg class="power-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M18.36 6.64a9 9 0 1 1-12.73 0"></path>
+          <line x1="12" y1="2" x2="12" y2="12"></line>
+        </svg>
+      </button>
+
+      <div class="connection-info">
+        <h2 id="connectionHeadline">Not Connected</h2>
+        <p id="connectionSub">Browser proxy is off</p>
+      </div>
+
+      <div class="ip-pill">
+        <img id="imgCountryFlag" src="../flags/globe.png" alt="Flag" class="flag-img">
+        <span id="txtPublicIP" class="ip-val">...</span>
+        <span class="dot">·</span>
+        <span id="txtPing" class="ip-val accent-text">-- ms</span>
+        <button id="btnRefreshPing" class="btn-refresh" title="Refresh">↻</button>
+      </div>
+    </main>
+
+    <!-- Desktop Sync Card -->
+    <section class="card compact-card">
+      <div class="card-row">
+        <div class="card-meta">
+          <span class="row-label">Desktop App</span>
+          <span id="coreDetailText" class="row-sub">Checking...</span>
+        </div>
+        <span id="coreOnlineBadge" class="mini-pill offline">Offline</span>
+      </div>
+      <button id="btnDisconnectCoreL3" class="btn-disconnect-l3 hidden">Disconnect Desktop VPN</button>
+    </section>
+
+    <!-- Active Tab Bypass -->
+    <section id="siteBypassCard" class="card compact-card hidden">
+      <div class="card-row">
+        <div class="card-meta">
+          <span class="row-label">Current Site</span>
+          <span id="txtCurrentDomain" class="domain-name">-</span>
+        </div>
+        <button id="btnToggleSiteBypass" class="btn-bypass-site">Bypass</button>
+      </div>
+    </section>
+
+    <!-- Transport Mode -->
+    <section class="card compact-card">
+      <select id="serverSelect" class="server-dropdown">
+        <option value="desktop_socks5">VortuVPN Local SOCKS5 (:10808)</option>
+        <option value="desktop_http">VortuVPN Local HTTP (:10808)</option>
+        <option value="custom">Custom Proxy</option>
+      </select>
+
+      <div id="customProxySection" class="custom-proxy-box hidden">
+        <div class="custom-row">
+          <select id="customScheme" class="custom-select">
+            <option value="socks5">SOCKS5</option>
+            <option value="http">HTTP</option>
+            <option value="https">HTTPS</option>
+          </select>
+          <input type="text" id="customHost" class="custom-input" placeholder="Host">
+          <input type="number" id="customPort" class="custom-input port-input" placeholder="Port">
+        </div>
+        <button id="btnSaveCustomProxy" class="btn-save-proxy">Save</button>
+      </div>
+    </section>
+
+    <!-- Minimal Protection Switches -->
+    <section class="card options-card">
+      <div class="toggle-row">
+        <span class="toggle-title">WebRTC Leak Shield</span>
+        <label class="switch">
+          <input type="checkbox" id="chkWebRtcShield" checked>
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div class="toggle-row">
+        <span class="toggle-title" id="lblTrackerShield">Threat &amp; Ad Shield</span>
+        <label class="switch">
+          <input type="checkbox" id="chkTrackerShield" checked>
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div class="toggle-row">
+        <span class="toggle-title">Bypass Local Network</span>
+        <label class="switch">
+          <input type="checkbox" id="chkBypassLan" checked>
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div class="toggle-row">
+        <span class="toggle-title">Streaming Direct Bypass</span>
+        <label class="switch">
+          <input type="checkbox" id="chkStreamBypass">
+          <span class="slider"></span>
+        </label>
+      </div>
+    </section>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

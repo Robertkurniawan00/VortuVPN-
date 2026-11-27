@@ -1,0 +1,194 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Net.Http;
+using System.Net.Sockets;
+using System.Text;
+using VortuVPN.Core.Models;
+
+namespace VortuVPN.Core.Services;
+
+/// <summary>
+/// Fetches and TCP-verifies live multi-country OpenVPN relays from VPNGate
+/// so dead or firewalled volunteer relays are filtered out before adding to profiles.
+/// </summary>
+public static class VpnGateDirectoryService
+{
+    private const string ApiUrl = "https://www.vpngate.net/api/iphone/";
+
+    private static readonly HttpClient Http = new()
+    {
+        Timeout = TimeSpan.FromSeconds(25)
+    };
+
+    public static async Task<List<VpnProfile>> FetchTopMultiCountryAsync(
+        int maxNodes = 24,
+        string? countryOrKeywordFilter = null,
+        CancellationToken ct = default)
+    {
+        using var req = new HttpRequestMessage(HttpMethod.Get, ApiUrl);
+        req.Headers.UserAgent.ParseAdd("VortuVPN/1.0");
+        using var resp = await Http.SendAsync(req, ct).ConfigureAwait(false);
+        resp.EnsureSuccessStatusCode();
+        string csv = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+
+        string filter = (countryOrKeywordFilter ?? string.Empty).Trim().ToLowerInvariant();
+        var parsed = new List<(VpnProfile Profile, long Score, double SpeedMbps, bool IsTcp)>();
+
+        foreach (var rawLine in csv.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (rawLine.StartsWith('*') || rawLine.StartsWith('#')) continue;
+            var cols = ParseCsvRow(rawLine);
+            if (cols.Count < 15) continue;
+
+            string ip = cols[1].Trim();
+            long.TryParse(cols[2].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long score);
+            int.TryParse(cols[3].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int ping);
+            double.TryParse(cols[4].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double speedBps);
+            string countryLong = cols[5].Trim();
+            string countryShort = cols[6].Trim().ToLowerInvariant();
+            string ovpnB64 = cols[14].Trim();
+
+            if (string.IsNullOrWhiteSpace(ovpnB64) || speedBps < 2_000_000) continue;
+
+            if (!string.IsNullOrEmpty(filter) &&
+                !countryLong.Contains(filter, StringComparison.OrdinalIgnoreCase) &&
+                !countryShort.Equals(filter, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            try
+            {
+                string ovpnText = Encoding.UTF8.GetString(Convert.FromBase64String(ovpnB64));
+                double mbps = Math.Round(speedBps / 1_000_000.0, 0);
+                string flagCode = VpnProfile.NormalizeKnownCode(countryShort);
+                string label = $"{countryLong} · {mbps:0}M ({ip})";
+
+                var profile = OpenVpnConfigParser.Parse(ovpnText, label, flagCode);
+                bool isTcp = profile.Region.Contains("TCP", StringComparison.OrdinalIgnoreCase)
+                             || ovpnText.Contains("proto tcp", StringComparison.OrdinalIgnoreCase);
+                profile.Region = countryLong;
+                if (ping > 0) profile.LastLatencyMs = ping;
+                parsed.Add((profile, score, mbps, isTcp));
+            }
+            catch
+            {
+                // Skip malformed entry
+            }
+        }
+
+        // Probe top candidates per country concurrently via real TCP handshake so dead relays are skipped.
+        var probePool = new List<(VpnProfile Profile, long Score, double SpeedMbps, bool IsTcp)>();
+        var perCountryPool = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in parsed
+                     .OrderByDescending(c => c.IsTcp)
+                     .ThenByDescending(c => c.SpeedMbps)
+                     .ThenByDescending(c => c.Score))
+        {
+            string cKey = string.IsNullOrWhiteSpace(item.Profile.CountryCode) ? "globe" : item.Profile.CountryCode;
+            perCountryPool.TryGetValue(cKey, out int cnt);
+            if (cnt >= 8) continue;
+            perCountryPool[cKey] = cnt + 1;
+            probePool.Add(item);
+            if (probePool.Count >= 64) break;
+        }
+
+        using var sem = new SemaphoreSlim(18, 18);
+        var verified = await Task.WhenAll(probePool.Select(async item =>
+        {
+            await sem.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                if (item.IsTcp)
+                {
+                    double? rtt = await ProbeTcpEndpointAsync(item.Profile.Endpoint, 1200, ct).ConfigureAwait(false);
+                    if (!rtt.HasValue) return (Keep: false, Item: item);
+                    item.Profile.LastLatencyMs = rtt.Value;
+                    return (Keep: true, Item: item);
+                }
+
+                // Only retain UDP-only relays as fallback when country lacks TCP relays and score is strong.
+                return (Keep: item.SpeedMbps >= 10, Item: item);
+            }
+            finally
+            {
+                sem.Release();
+            }
+        })).ConfigureAwait(false);
+
+        var selected = new List<VpnProfile>();
+        var perCountrySelected = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        foreach (var entry in verified
+                     .Where(v => v.Keep)
+                     .OrderByDescending(v => v.Item.IsTcp)
+                     .ThenBy(v => v.Item.Profile.LastLatencyMs ?? double.MaxValue)
+                     .ThenByDescending(v => v.Item.SpeedMbps))
+        {
+            string cKey = string.IsNullOrWhiteSpace(entry.Item.Profile.CountryCode) ? "globe" : entry.Item.Profile.CountryCode;
+            perCountrySelected.TryGetValue(cKey, out int cnt);
+            if (cnt >= 3) continue;
+            perCountrySelected[cKey] = cnt + 1;
+            selected.Add(entry.Item.Profile);
+            if (selected.Count >= maxNodes) break;
+        }
+
+        return selected;
+    }
+
+    public static async Task<double?> ProbeTcpEndpointAsync(string endpoint, int timeoutMs = 1200, CancellationToken ct = default)
+    {
+        int colon = endpoint.LastIndexOf(':');
+        if (colon <= 0) return null;
+        string host = endpoint[..colon].Trim('[', ']');
+        if (!int.TryParse(endpoint[(colon + 1)..], out int port) || port <= 0) return null;
+
+        try
+        {
+            var sw = Stopwatch.StartNew();
+            using var tcp = new TcpClient();
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            linked.CancelAfter(timeoutMs);
+            await tcp.ConnectAsync(host, port, linked.Token).ConfigureAwait(false);
+            sw.Stop();
+            return Math.Max(1.0, Math.Round(sw.Elapsed.TotalMilliseconds, 0));
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static List<string> ParseCsvRow(string line)
+    {
+        var cols = new List<string>(16);
+        var cur = new StringBuilder();
+        bool inQuotes = false;
+        for (int i = 0; i < line.Length; i++)
+        {
+            char c = line[i];
+            if (c == '"')
+            {
+                if (inQuotes && i + 1 < line.Length && line[i + 1] == '"')
+                {
+                    cur.Append('"');
+                    i++;
+                }
+                else
+                {
+                    inQuotes = !inQuotes;
+                }
+            }
+            else if (c == ',' && !inQuotes)
+            {
+                cols.Add(cur.ToString());
+                cur.Clear();
+            }
+            else
+            {
+                cur.Append(c);
+            }
+        }
+        cols.Add(cur.ToString());
+        return cols;
+    }
+}

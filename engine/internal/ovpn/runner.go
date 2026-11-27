@@ -1,0 +1,585 @@
+//go:build windows
+
+package ovpn
+
+import (
+	"bufio"
+	"fmt"
+	"log"
+	"net"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/vortuvpn/engine/internal/netcfg"
+	"golang.org/x/sys/windows"
+	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
+)
+
+type Stats struct {
+	State              string
+	TunnelIPv4         string
+	RemoteIP           string
+	RxBytes            uint64
+	TxBytes            uint64
+	RxBps              float64
+	TxBps              float64
+	ConnectedSinceUnix int64
+	LastError          string
+}
+
+type Runner struct {
+	mu      sync.Mutex
+	cmd     *exec.Cmd
+	mgmt    net.Conn
+	tempDir string
+	stats   Stats
+
+	prevAt      time.Time
+	prevRx      uint64
+	prevTx      uint64
+	bypassState *netcfg.AppliedState
+	tunLUID     uint64
+	doneCh      chan struct{}
+	closeOnce   sync.Once
+	stopOnce    sync.Once
+	onExit      func()
+}
+
+// FindOpenVpnBinary locates the bundled portable openvpn.exe or a system installation.
+func FindOpenVpnBinary() (string, error) {
+	exePath, err := os.Executable()
+	if err == nil {
+		dir := filepath.Dir(exePath)
+		candidates := []string{
+			filepath.Join(dir, "openvpn", "openvpn.exe"),
+			filepath.Join(dir, "openvpn.exe"),
+		}
+		for _, c := range candidates {
+			if _, stErr := os.Stat(c); stErr == nil {
+				return c, nil
+			}
+		}
+	}
+	sysCandidates := []string{
+		`C:\Program Files\OpenVPN\bin\openvpn.exe`,
+		`C:\Program Files (x86)\OpenVPN\bin\openvpn.exe`,
+	}
+	for _, c := range sysCandidates {
+		if _, stErr := os.Stat(c); stErr == nil {
+			return c, nil
+		}
+	}
+	if p, lookErr := exec.LookPath("openvpn.exe"); lookErr == nil {
+		return p, nil
+	}
+	return "", fmt.Errorf("openvpn.exe not found (run build.ps1 to bundle portable OpenVPN 2.7)")
+}
+
+// SanitizeConfig strips dangerous hook directives and injects safe Wintun + 4MB streaming flags.
+func SanitizeConfig(rawOvpn string, mgmtPort int, authFilePath string, hasLegacyProvider bool, dnsOverrides []string) string {
+	var b strings.Builder
+	hasTap := false
+	hasDataCiphers := false
+	hasFallback := false
+
+	blockedDirectives := map[string]bool{
+		"script-security":      true,
+		"up":                   true,
+		"down":                 true,
+		"route-up":             true,
+		"route-pre-down":       true,
+		"client-connect":       true,
+		"client-disconnect":    true,
+		"learn-address":        true,
+		"plugin":               true,
+		"tls-verify":           true,
+		"ipchange":             true,
+		"auth-user-pass-verify": true,
+		"askpass":              true,
+		"setenv":               true,
+		"log":                  true,
+		"log-append":           true,
+		"status":               true,
+		"writepid":             true,
+		"cd":                   true,
+		"chroot":               true,
+		"management":           true,
+		"management-hold":      true,
+		"auth-user-pass":       true,
+		"windows-driver":       true,
+		"rcvbuf":               true,
+		"sndbuf":               true,
+		"block-outside-dns":    true,
+		"block-ipv6":           true,
+		"providers":            true,
+		"tls-cert-profile":     true,
+		"pull-filter":          true,
+	}
+
+	hasDnsOverride := false
+	for _, dns := range dnsOverrides {
+		if ip := net.ParseIP(strings.TrimSpace(dns)); ip != nil && ip.To4() != nil {
+			hasDnsOverride = true
+			break
+		}
+	}
+
+	lines := strings.Split(strings.ReplaceAll(rawOvpn, "\r\n", "\n"), "\n")
+	for _, rawLine := range lines {
+		trimmed := strings.TrimSpace(rawLine)
+		fields := strings.Fields(strings.ToLower(trimmed))
+		if len(fields) > 0 {
+			dir := fields[0]
+			if dir == "dev" && len(fields) >= 2 && fields[1] == "tap" {
+				hasTap = true
+			} else if dir == "data-ciphers-fallback" {
+				hasFallback = true
+			} else if dir == "data-ciphers" {
+				hasDataCiphers = true
+			}
+			if blockedDirectives[dir] {
+				continue
+			}
+			if hasDnsOverride && dir == "dhcp-option" && len(fields) >= 2 && fields[1] == "dns" {
+				continue
+			}
+		}
+		b.WriteString(rawLine)
+		b.WriteByte('\n')
+	}
+
+	b.WriteString("\n# VortuVPN Runtime Managed Directives\n")
+	if !hasTap {
+		b.WriteString("windows-driver wintun\n")
+	}
+	if hasLegacyProvider {
+		b.WriteString("providers legacy default\n")
+	}
+	b.WriteString("tls-cert-profile insecure\n")
+	if !hasDataCiphers {
+		b.WriteString("data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:AES-128-CBC\n")
+	}
+	if !hasFallback {
+		b.WriteString("data-ciphers-fallback AES-128-CBC\n")
+	}
+	b.WriteString("block-outside-dns\n")
+	b.WriteString("block-ipv6\n")
+	b.WriteString("rcvbuf 4194304\n")
+	b.WriteString("sndbuf 4194304\n")
+	b.WriteString("connect-retry-max 2\n")
+	b.WriteString("resolv-retry 4\n")
+	b.WriteString(fmt.Sprintf("management 127.0.0.1 %d\n", mgmtPort))
+	b.WriteString("management-hold\n")
+
+	if authFilePath != "" {
+		b.WriteString(fmt.Sprintf("auth-user-pass %q\n", authFilePath))
+	}
+	if hasDnsOverride {
+		b.WriteString("pull-filter ignore \"dhcp-option DNS\"\n")
+		for _, dns := range dnsOverrides {
+			if ip := net.ParseIP(strings.TrimSpace(dns)); ip != nil && ip.To4() != nil {
+				b.WriteString(fmt.Sprintf("dhcp-option DNS %s\n", ip.String()))
+			}
+		}
+	}
+	return b.String()
+}
+
+func allocateFreeTCPPort() (int, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	defer ln.Close()
+	_, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	return strconv.Atoi(portStr)
+}
+
+// Start launches OpenVPN using Wintun, attaches to its management console, and waits until connected.
+func Start(rawOvpn, username, password string, dnsOverrides []string, bypassCIDRs []string, onExit func()) (*Runner, error) {
+	ovpnExe, err := FindOpenVpnBinary()
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(rawOvpn) == "" {
+		return nil, fmt.Errorf("empty OpenVPN configuration")
+	}
+
+	mgmtPort, err := allocateFreeTCPPort()
+	if err != nil {
+		return nil, fmt.Errorf("mgmt port alloc: %w", err)
+	}
+
+	tmpDir, err := os.MkdirTemp("", "vortuvpn-ovpn-*")
+	if err != nil {
+		return nil, fmt.Errorf("mkdtemp: %w", err)
+	}
+
+	cleanUser := strings.NewReplacer("\r", "", "\n", "").Replace(strings.TrimSpace(username))
+	cleanPass := strings.NewReplacer("\r", "", "\n", "").Replace(password)
+	authPath := ""
+	if cleanUser != "" || strings.TrimSpace(cleanPass) != "" {
+		authPath = filepath.Join(tmpDir, "auth.txt")
+		authContent := cleanUser + "\n" + cleanPass + "\n"
+		if err := os.WriteFile(authPath, []byte(authContent), 0o600); err != nil {
+			_ = os.RemoveAll(tmpDir)
+			return nil, err
+		}
+	}
+
+	ovpnDir := filepath.Dir(ovpnExe)
+	legacyPath := filepath.Join(ovpnDir, "ssl", "modules", "legacy.dll")
+	_, legErr := os.Stat(legacyPath)
+	hasLegacy := legErr == nil
+
+	sanitized := SanitizeConfig(rawOvpn, mgmtPort, authPath, hasLegacy, dnsOverrides)
+	cfgPath := filepath.Join(tmpDir, "client.ovpn")
+	if err := os.WriteFile(cfgPath, []byte(sanitized), 0o600); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return nil, err
+	}
+
+	cmd := exec.Command(ovpnExe, "--config", cfgPath)
+	cmd.Dir = ovpnDir
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000} // CREATE_NO_WINDOW
+	if hasLegacy {
+		cmd.Env = append(os.Environ(), "OPENSSL_MODULES="+filepath.Join(ovpnDir, "ssl", "modules"))
+	}
+
+	stdoutPipe, _ := cmd.StdoutPipe()
+	stderrPipe, _ := cmd.StderrPipe()
+
+	if err := cmd.Start(); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return nil, fmt.Errorf("start openvpn.exe: %w", err)
+	}
+
+	r := &Runner{
+		cmd:     cmd,
+		tempDir: tmpDir,
+		stats:   Stats{State: "Connecting"},
+		doneCh:  make(chan struct{}),
+		onExit:  onExit,
+	}
+
+	// Drain stdout/stderr pipes cleanly BEFORE cmd.Wait() so pipe FDs are never closed mid-read.
+	var drainWg sync.WaitGroup
+	drain := func(tag string, pipe any) {
+		defer drainWg.Done()
+		if pipe == nil {
+			return
+		}
+		if rd, ok := pipe.(interface{ Read([]byte) (int, error) }); ok {
+			sc := bufio.NewScanner(rd)
+			for sc.Scan() {
+				line := sc.Text()
+				if strings.Contains(line, "AUTH_FAILED") || strings.Contains(line, "ERROR") || strings.Contains(line, "FATAL") {
+					log.Printf("[%s] %s", tag, line)
+					r.mu.Lock()
+					r.stats.LastError = line
+					r.mu.Unlock()
+				}
+			}
+		}
+	}
+	drainWg.Add(2)
+	go drain("ovpn", stdoutPipe)
+	go drain("ovpn:err", stderrPipe)
+
+	go func() {
+		drainWg.Wait()
+		_ = cmd.Wait()
+		r.closeOnce.Do(func() { close(r.doneCh) })
+		var unexpectedDisconnect bool
+		r.mu.Lock()
+		if r.stats.State == "Connecting" {
+			r.stats.State = "Error"
+			if r.stats.LastError == "" {
+				r.stats.LastError = "openvpn process exited before connecting"
+			}
+		} else if r.stats.State == "Connected" {
+			r.stats.State = "Disconnected"
+			unexpectedDisconnect = true
+		}
+		cb := r.onExit
+		r.mu.Unlock()
+		if unexpectedDisconnect && cb != nil {
+			go cb()
+		}
+	}()
+
+	// Connect to management interface
+	var mgmtConn net.Conn
+	mgmtAddr := fmt.Sprintf("127.0.0.1:%d", mgmtPort)
+	for i := 0; i < 30; i++ {
+		select {
+		case <-r.doneCh:
+			_ = r.Stop()
+			return nil, fmt.Errorf("openvpn terminated early: %s", r.Stats().LastError)
+		default:
+		}
+		c, dialErr := net.DialTimeout("tcp", mgmtAddr, 300*time.Millisecond)
+		if dialErr == nil {
+			mgmtConn = c
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	if mgmtConn == nil {
+		_ = r.Stop()
+		return nil, fmt.Errorf("timed out waiting for OpenVPN management interface")
+	}
+
+	r.mu.Lock()
+	r.mgmt = mgmtConn
+	r.mu.Unlock()
+
+	connectedCh := make(chan string, 2)
+	go r.readManagementLoop(mgmtConn, connectedCh)
+
+	_, _ = fmt.Fprintf(mgmtConn, "state on\nbytecount 1\nhold release\n")
+
+	select {
+	case res := <-connectedCh:
+		if res != "OK" {
+			_ = r.Stop()
+			return nil, fmt.Errorf("%s", res)
+		}
+	case <-r.doneCh:
+		msg := r.Stats().LastError
+		_ = r.Stop()
+		if msg == "" {
+			msg = "openvpn disconnected during handshake"
+		}
+		return nil, fmt.Errorf("%s", msg)
+	case <-time.After(20 * time.Second):
+		_ = r.Stop()
+		return nil, fmt.Errorf("OpenVPN connection timed out after 20s")
+	}
+
+	st := r.Stats()
+	r.applyBypassRoutesAndFindLuid(st.TunnelIPv4, bypassCIDRs)
+	log.Printf("OpenVPN connected: tunIP=%s remote=%s tunLUID=%d", st.TunnelIPv4, st.RemoteIP, r.TunLUID())
+	return r, nil
+}
+
+func (r *Runner) readManagementLoop(conn net.Conn, connectedCh chan<- string) {
+	sc := bufio.NewScanner(conn)
+	notified := false
+	signalOnce := func(val string) {
+		if !notified {
+			notified = true
+			select {
+			case connectedCh <- val:
+			default:
+			}
+		}
+	}
+
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if strings.HasPrefix(line, ">STATE:") {
+			parts := strings.Split(strings.TrimPrefix(line, ">STATE:"), ",")
+			if len(parts) >= 2 {
+				stateName := parts[1]
+				r.mu.Lock()
+				switch stateName {
+				case "CONNECTED":
+					statusWord := ""
+					if len(parts) >= 3 {
+						statusWord = parts[2]
+					}
+					if statusWord == "SUCCESS" || statusWord == "" {
+						r.stats.State = "Connected"
+						r.stats.ConnectedSinceUnix = time.Now().Unix()
+						if len(parts) >= 4 && parts[3] != "" {
+							r.stats.TunnelIPv4 = parts[3] + "/32"
+						}
+						if len(parts) >= 5 && parts[4] != "" {
+							r.stats.RemoteIP = parts[4]
+						}
+						signalOnce("OK")
+					}
+				case "EXITING":
+					reason := "exiting"
+					if len(parts) >= 3 {
+						reason = parts[2]
+					}
+					if r.stats.State == "Connecting" {
+						r.stats.State = "Error"
+						r.stats.LastError = "OpenVPN exiting: " + reason
+						signalOnce(r.stats.LastError)
+					}
+				}
+				r.mu.Unlock()
+			}
+		} else if strings.HasPrefix(line, ">BYTECOUNT:") {
+			vals := strings.Split(strings.TrimPrefix(line, ">BYTECOUNT:"), ",")
+			if len(vals) == 2 {
+				rx, err1 := strconv.ParseUint(vals[0], 10, 64)
+				tx, err2 := strconv.ParseUint(vals[1], 10, 64)
+				if err1 == nil && err2 == nil {
+					now := time.Now()
+					r.mu.Lock()
+					if !r.prevAt.IsZero() {
+						dt := now.Sub(r.prevAt).Seconds()
+						if dt >= 0.25 {
+							if rx >= r.prevRx {
+								r.stats.RxBps = float64(rx-r.prevRx) / dt
+							}
+							if tx >= r.prevTx {
+								r.stats.TxBps = float64(tx-r.prevTx) / dt
+							}
+							r.prevRx = rx
+							r.prevTx = tx
+							r.prevAt = now
+						}
+					} else {
+						r.prevAt = now
+						r.prevRx = rx
+						r.prevTx = tx
+					}
+					r.stats.RxBytes = rx
+					r.stats.TxBytes = tx
+					r.mu.Unlock()
+				}
+			}
+		}
+	}
+}
+
+// FilterNonOverlappingBypassCIDRs parses IPv4 bypass prefixes while skipping any CIDR
+// that overlaps the assigned OpenVPN tunnel IP (e.g. 10.0.0.0/8 vs 10.8.0.6/32).
+func FilterNonOverlappingBypassCIDRs(tunCIDR string, bypassCIDRs []string) []netip.Prefix {
+	tunIPStr := strings.Split(strings.TrimSpace(tunCIDR), "/")[0]
+	tunAddr, tunErr := netip.ParseAddr(tunIPStr)
+	hasTun := tunErr == nil && tunAddr.Is4()
+
+	var filtered []netip.Prefix
+	seen := make(map[netip.Prefix]bool)
+	for _, raw := range bypassCIDRs {
+		pfx, err := netip.ParsePrefix(strings.TrimSpace(raw))
+		if err != nil || !pfx.Addr().Is4() {
+			continue
+		}
+		pfx = pfx.Masked()
+		if hasTun && pfx.Contains(tunAddr) {
+			continue
+		}
+		if !seen[pfx] {
+			seen[pfx] = true
+			filtered = append(filtered, pfx)
+		}
+	}
+	return filtered
+}
+
+func (r *Runner) applyBypassRoutesAndFindLuid(tunCIDR string, bypassCIDRs []string) {
+	tunIPStr := strings.Split(tunCIDR, "/")[0]
+	tunAddr, err := netip.ParseAddr(tunIPStr)
+	if err == nil && tunAddr.Is4() {
+		for attempt := 0; attempt < 8; attempt++ {
+			if ifaces, aErr := winipcfg.GetAdaptersAddresses(windows.AF_INET, winipcfg.GAAFlagIncludeAllInterfaces); aErr == nil {
+			findTunLoop:
+				for _, ifc := range ifaces {
+					for ua := ifc.FirstUnicastAddress; ua != nil; ua = ua.Next {
+						ip, ok := netip.AddrFromSlice(ua.Address.IP())
+						if ok && ip == tunAddr {
+							r.mu.Lock()
+							r.tunLUID = uint64(ifc.LUID)
+							r.mu.Unlock()
+							break findTunLoop
+						}
+					}
+				}
+			}
+			if r.TunLUID() != 0 {
+				break
+			}
+			time.Sleep(150 * time.Millisecond)
+		}
+	}
+
+	filtered := FilterNonOverlappingBypassCIDRs(tunCIDR, bypassCIDRs)
+	if len(filtered) > 0 {
+		origLUID, origNextHop, gErr := netcfg.FindDefaultGateway(winipcfg.LUID(r.TunLUID()))
+		if gErr == nil {
+			st := &netcfg.AppliedState{
+				OrigGatewayLUID: origLUID,
+				OrigNextHop:     origNextHop,
+			}
+			for _, pfx := range filtered {
+				_ = origLUID.DeleteRoute(pfx, origNextHop)
+				if err := origLUID.AddRoute(pfx, origNextHop, 1); err == nil {
+					st.PinnedRoutes = append(st.PinnedRoutes, pfx)
+				}
+			}
+			r.mu.Lock()
+			r.bypassState = st
+			r.mu.Unlock()
+		}
+	}
+}
+
+func (r *Runner) TunLUID() uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.tunLUID
+}
+
+func (r *Runner) Stats() Stats {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.stats
+}
+
+func (r *Runner) Stop() error {
+	r.stopOnce.Do(func() {
+		r.mu.Lock()
+		mgmt := r.mgmt
+		cmd := r.cmd
+		tmpDir := r.tempDir
+		bypass := r.bypassState
+		r.mgmt = nil
+		r.cmd = nil
+		r.tempDir = ""
+		r.bypassState = nil
+		r.onExit = nil
+		r.mu.Unlock()
+
+		if bypass != nil {
+			for _, pfx := range bypass.PinnedRoutes {
+				_ = bypass.OrigGatewayLUID.DeleteRoute(pfx, bypass.OrigNextHop)
+			}
+		}
+
+		if mgmt != nil {
+			_, _ = fmt.Fprintf(mgmt, "signal SIGTERM\n")
+			_ = mgmt.Close()
+		}
+
+		if cmd != nil && cmd.Process != nil {
+			select {
+			case <-r.doneCh:
+			case <-time.After(2500 * time.Millisecond):
+				_ = cmd.Process.Kill()
+				select {
+				case <-r.doneCh:
+				case <-time.After(1 * time.Second):
+				}
+			}
+		}
+
+		if tmpDir != "" {
+			_ = os.RemoveAll(tmpDir)
+		}
+	})
+	return nil
+}

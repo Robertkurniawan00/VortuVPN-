@@ -1,0 +1,62 @@
+# ==============================================================================
+# VortuVPN - Git Ignore Rules
+# ==============================================================================
+
+# Build & Release Outputs
+/dist/
+/.tools/
+bin/
+obj/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.ilk
+*.idb
+*.syso
+*.o
+*.a
+*.msi
+*.zip
+*.tar.gz
+*.7z
+
+# Visual Studio & IDE Configurations
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+*.opensdf
+*.sdf
+
+# Go Artifacts & Profiling
+*.test
+*.prof
+
+# Python Caches & Virtual Envs
+__pycache__/
+*.py[cod]
+*$py.class
+venv/
+.env
+.venv/
+env/
+
+# Logs & Temporary Files
+*.log
+*.tmp
+*.temp
+*.bak
+*.corrupt-*.bak
+local_test_*
+TestResults/
+
+# Windows OS metadata
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/

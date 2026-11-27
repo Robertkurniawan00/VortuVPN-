@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Platforms>AnyCPU;x64</Platforms>
+    <Version>1.1.0</Version>
+    <AssemblyVersion>1.1.0.0</AssemblyVersion>
+    <FileVersion>1.1.0.0</FileVersion>
+    <Company>VortuVPN</Company>
+    <Product>VortuVPN</Product>
+    <Description>VortuVPN Core Services, Tunnel IPC, DPAPI Storage &amp; Diagnostics</Description>
+    <Copyright>Copyright (C) 2026 VortuVPN</Copyright>
+  </PropertyGroup>
+
+</Project>

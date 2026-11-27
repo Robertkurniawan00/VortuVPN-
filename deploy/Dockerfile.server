@@ -1,0 +1,22 @@
+# Build from repository root:
+#   docker build -f deploy/Dockerfile.server -t vortuvpn-server .
+# Run:
+#   docker run -d --name vortuvpn-server --cap-add=NET_ADMIN --device=/dev/net/tun \
+#     --sysctl net.ipv4.ip_forward=1 -p 51820:51820/udp -v vortuvpn_cfg:/etc/vortuvpn vortuvpn-server
+FROM golang:1.23-alpine AS builder
+
+WORKDIR /src
+RUN apk add --no-cache git
+COPY engine/go.mod engine/go.sum* ./
+RUN go mod download
+COPY engine/ ./
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /out/vortuvpn-server ./cmd/vortuvpn-server
+
+FROM alpine:3.20
+RUN apk add --no-cache iproute2 iptables ca-certificates
+COPY --from=builder /out/vortuvpn-server /usr/local/bin/vortuvpn-server
+VOLUME ["/etc/vortuvpn"]
+EXPOSE 51820/udp
+
+ENTRYPOINT ["/bin/sh", "-c", "mkdir -p /etc/vortuvpn && if [ ! -f /etc/vortuvpn/server.json ]; then /usr/local/bin/vortuvpn-server init --config /etc/vortuvpn/server.json --port ${VORTUVPN_PORT:-51820} --cidr ${VORTUVPN_CIDR:-10.66.66.1/24} --wan ${VORTUVPN_WAN:-eth0}; fi && exec /usr/local/bin/vortuvpn-server \"$@\"", "--"]
+CMD ["serve", "--config", "/etc/vortuvpn/server.json"]

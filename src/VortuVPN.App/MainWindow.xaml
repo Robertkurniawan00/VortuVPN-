@@ -1,0 +1,697 @@
+<Window x:Class="VortuVPN.App.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="VortuVPN"
+        Icon="pack://application:,,,/Resources/vortuvpn.ico"
+        Height="620" Width="940" MinHeight="560" MinWidth="840"
+        WindowStartupLocation="CenterScreen"
+        Background="{StaticResource BgRoot}"
+        Foreground="{StaticResource TextPrimary}"
+        FontFamily="Segoe UI">
+
+    <Window.Resources>
+        <Style TargetType="RadioButton" x:Key="NavBtn">
+            <Setter Property="Foreground" Value="{StaticResource TextSecondary}" />
+            <Setter Property="FontSize" Value="13.5" />
+            <Setter Property="FontWeight" Value="Medium" />
+            <Setter Property="Padding" Value="12,10" />
+            <Setter Property="Margin" Value="0,2" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="RadioButton">
+                        <Border x:Name="Bd" Background="Transparent" CornerRadius="8" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#182030" />
+                                <Setter Property="Foreground" Value="#F3F6FA" />
+                            </Trigger>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#142C30" />
+                                <Setter Property="Foreground" Value="#2DD4BF" />
+                                <Setter Property="FontWeight" Value="SemiBold" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style TargetType="Border" x:Key="Card">
+            <Setter Property="Background" Value="{StaticResource BgCard}" />
+            <Setter Property="BorderBrush" Value="{StaticResource BorderSubtle}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="CornerRadius" Value="12" />
+            <Setter Property="Padding" Value="16" />
+        </Style>
+
+        <!-- Clean Circular Power Button -->
+        <Style TargetType="Button" x:Key="PowerCircleBtn">
+            <Setter Property="Width" Value="128" />
+            <Setter Property="Height" Value="128" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Grid>
+                            <!-- Outer subtle halo -->
+                            <Ellipse x:Name="Halo" Stroke="#232E42" StrokeThickness="2" Fill="#111824" />
+                            <!-- Inner ring -->
+                            <Ellipse x:Name="Inner" Margin="10" Fill="#161E2E" Stroke="#2C3A52" StrokeThickness="2" />
+                            <!-- Vector Power Icon -->
+                            <Viewbox Width="44" Height="44">
+                                <Canvas Width="24" Height="24">
+                                    <Path x:Name="PowerArc"
+                                          Data="M 18.36,6.64 A 9,9 0 1 1 5.64,6.64"
+                                          Stroke="#94A3B8" StrokeThickness="2.4" StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
+                                    <Line x:Name="PowerStem"
+                                          X1="12" Y1="2" X2="12" Y2="11.5"
+                                          Stroke="#94A3B8" StrokeThickness="2.4" StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
+                                </Canvas>
+                            </Viewbox>
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Inner" Property="Stroke" Value="#2DD4BF" />
+                                <Setter TargetName="PowerArc" Property="Stroke" Value="#2DD4BF" />
+                                <Setter TargetName="PowerStem" Property="Stroke" Value="#2DD4BF" />
+                            </Trigger>
+                            <DataTrigger Binding="{Binding IsConnected}" Value="True">
+                                <Setter TargetName="Halo" Property="Stroke" Value="#14B8A6" />
+                                <Setter TargetName="Halo" Property="Fill" Value="#0C2624" />
+                                <Setter TargetName="Inner" Property="Fill" Value="#103834" />
+                                <Setter TargetName="Inner" Property="Stroke" Value="#2DD4BF" />
+                                <Setter TargetName="PowerArc" Property="Stroke" Value="#2DD4BF" />
+                                <Setter TargetName="PowerStem" Property="Stroke" Value="#2DD4BF" />
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding IsConnecting}" Value="True">
+                                <Setter TargetName="Halo" Property="Stroke" Value="#F59E0B" />
+                                <Setter TargetName="Inner" Property="Stroke" Value="#F59E0B" />
+                                <Setter TargetName="PowerArc" Property="Stroke" Value="#F59E0B" />
+                                <Setter TargetName="PowerStem" Property="Stroke" Value="#F59E0B" />
+                            </DataTrigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Inner" Property="Margin" Value="12" />
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Halo" Property="Opacity" Value="0.45" />
+                                <Setter TargetName="Inner" Property="Opacity" Value="0.45" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
+    <Grid TextElement.Foreground="{StaticResource TextPrimary}">
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="196" />
+            <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
+
+        <!-- Minimal Left Sidebar -->
+        <Border Grid.Column="0" Background="{StaticResource BgSidebar}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="0,0,1,0" Padding="14,18">
+            <DockPanel>
+                <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="6,2,6,26">
+                    <Image Source="pack://application:,,,/Resources/vortuvpn.png" Width="30" Height="30" RenderOptions.BitmapScalingMode="HighQuality" Margin="0,0,10,0" />
+                    <TextBlock Text="VortuVPN" FontSize="17" FontWeight="SemiBold" VerticalAlignment="Center" Foreground="{StaticResource TextPrimary}" />
+                </StackPanel>
+
+                <!-- Bottom Compact Status Pill -->
+                <Border DockPanel.Dock="Bottom" Background="#0D1117" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="10" Padding="11,9">
+                    <StackPanel>
+                        <StackPanel Orientation="Horizontal">
+                            <Ellipse Width="7" Height="7" VerticalAlignment="Center" Margin="0,0,7,0">
+                                <Ellipse.Style>
+                                    <Style TargetType="Ellipse">
+                                        <Setter Property="Fill" Value="#8B98AE" />
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding IsConnected}" Value="True">
+                                                <Setter Property="Fill" Value="#10B981" />
+                                            </DataTrigger>
+                                            <DataTrigger Binding="{Binding IsConnecting}" Value="True">
+                                                <Setter Property="Fill" Value="#F59E0B" />
+                                            </DataTrigger>
+                                            <DataTrigger Binding="{Binding IsError}" Value="True">
+                                                <Setter Property="Fill" Value="#F43F5E" />
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Ellipse.Style>
+                            </Ellipse>
+                            <TextBlock Text="{Binding TunnelState}" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}" />
+                        </StackPanel>
+                        <TextBlock Text="{Binding ProxyBridgeText}" FontSize="11" Foreground="{StaticResource TextSecondary}" Margin="0,4,0,0" TextTrimming="CharacterEllipsis" />
+                    </StackPanel>
+                </Border>
+
+                <!-- Navigation -->
+                <StackPanel>
+                    <RadioButton Style="{StaticResource NavBtn}" Content="Home" IsChecked="True" Click="Nav_Click" Tag="Home" />
+                    <RadioButton Style="{StaticResource NavBtn}" Content="Servers" Click="Nav_Click" Tag="Servers" />
+                    <RadioButton Style="{StaticResource NavBtn}" Content="Speed Test" Click="Nav_Click" Tag="Speed" />
+                    <RadioButton Style="{StaticResource NavBtn}" Content="Settings" Click="Nav_Click" Tag="Settings" />
+                </StackPanel>
+            </DockPanel>
+        </Border>
+
+        <!-- Content Area -->
+        <Grid Grid.Column="1" Margin="22,20">
+
+            <!-- TAB 1: HOME (Clean 2-Column Figma VPN Layout) -->
+            <Grid x:Name="TabHome">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="1.15*" />
+                    <ColumnDefinition Width="16" />
+                    <ColumnDefinition Width="1*" />
+                </Grid.ColumnDefinitions>
+
+                <!-- Left: Hero Power Circle + Live Traffic -->
+                <Border Grid.Column="0" Style="{StaticResource Card}" Padding="20">
+                    <DockPanel>
+                        <!-- Top Status -->
+                        <StackPanel DockPanel.Dock="Top" HorizontalAlignment="Center" Margin="0,4,0,0">
+                            <TextBlock Text="{Binding HeroTitleText}" FontSize="22" FontWeight="SemiBold" HorizontalAlignment="Center">
+                                <TextBlock.Style>
+                                    <Style TargetType="TextBlock">
+                                        <Setter Property="Foreground" Value="{StaticResource TextPrimary}" />
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding IsConnected}" Value="True">
+                                                <Setter Property="Foreground" Value="{StaticResource AccentCyan}" />
+                                            </DataTrigger>
+                                            <DataTrigger Binding="{Binding IsError}" Value="True">
+                                                <Setter Property="Foreground" Value="{StaticResource AccentRose}" />
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </TextBlock.Style>
+                            </TextBlock>
+                            <Grid HorizontalAlignment="Center" MaxWidth="312" Margin="0,6,0,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <Image Grid.Column="0" Source="{Binding SelectedProfile.FlagUri}" Width="20" Height="14" Stretch="UniformToFill"
+                                       RenderOptions.BitmapScalingMode="HighQuality" Margin="0,2,7,0" VerticalAlignment="Top">
+                                    <Image.Style>
+                                        <Style TargetType="Image">
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding SelectedProfile}" Value="{x:Null}">
+                                                    <Setter Property="Visibility" Value="Collapsed" />
+                                                </DataTrigger>
+                                                <DataTrigger Binding="{Binding IsError}" Value="True">
+                                                    <Setter Property="Visibility" Value="Collapsed" />
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </Image.Style>
+                                </Image>
+                                <TextBlock Grid.Column="1" Text="{Binding HeroSubText}" FontSize="12" TextAlignment="Center"
+                                           TextWrapping="Wrap" TextTrimming="CharacterEllipsis" MaxHeight="52">
+                                    <TextBlock.Style>
+                                        <Style TargetType="TextBlock">
+                                            <Setter Property="Foreground" Value="{StaticResource TextSecondary}" />
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding IsError}" Value="True">
+                                                    <Setter Property="Foreground" Value="#FDA4AF" />
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </TextBlock.Style>
+                                </TextBlock>
+                            </Grid>
+                        </StackPanel>
+
+                        <!-- Bottom Compact Speed Strip & Live Waveform -->
+                        <StackPanel DockPanel.Dock="Bottom">
+                            <Border Background="#111620" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="10" Padding="14,11">
+                                <StackPanel>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="1" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="1" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0">
+                                            <TextBlock Text="DOWNLOAD" FontSize="10" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}" />
+                                            <TextBlock Text="{Binding RxRateText}" FontSize="14.5" FontWeight="SemiBold" Foreground="{StaticResource AccentCyan}" Margin="0,3,0,0" />
+                                        </StackPanel>
+                                        <Border Grid.Column="1" Background="#1F2838" Margin="0,2" />
+                                        <StackPanel Grid.Column="2" HorizontalAlignment="Center">
+                                            <TextBlock Text="UPLOAD" FontSize="10" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}" HorizontalAlignment="Center" />
+                                            <TextBlock Text="{Binding TxRateText}" FontSize="14.5" FontWeight="SemiBold" Foreground="{StaticResource AccentEmerald}" Margin="0,3,0,0" HorizontalAlignment="Center" />
+                                        </StackPanel>
+                                        <Border Grid.Column="3" Background="#1F2838" Margin="0,2" />
+                                        <StackPanel Grid.Column="4" HorizontalAlignment="Right">
+                                            <TextBlock Text="LATENCY" FontSize="10" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}" HorizontalAlignment="Right" />
+                                            <TextBlock Text="{Binding RttText}" FontSize="14.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}" Margin="0,3,0,0" HorizontalAlignment="Right" />
+                                        </StackPanel>
+                                    </Grid>
+                                    <Border BorderBrush="#1C2433" BorderThickness="0,1,0,0" Margin="0,9,0,0" Padding="0,8,0,0">
+                                        <DockPanel>
+                                            <TextBlock DockPanel.Dock="Right" Text="{Binding WarpBadge}" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource AccentCyan}" VerticalAlignment="Center" />
+                                            <TextBlock Text="{Binding TotalTrafficText}" FontSize="11" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" />
+                                        </DockPanel>
+                                    </Border>
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
+
+                        <!-- Center Power Button + IP Pill -->
+                        <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
+                            <Button Style="{StaticResource PowerCircleBtn}" Command="{Binding ConnectToggleCommand}" ToolTip="{Binding ConnectButtonLabel}" />
+
+                            <TextBlock Text="{Binding UptimeText}" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}"
+                                       HorizontalAlignment="Center" Margin="0,12,0,10" />
+
+                            <Border Background="#111620" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="18" Padding="12,5">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="{Binding IpSummaryPill}" FontSize="12" Foreground="{StaticResource TextPrimary}" VerticalAlignment="Center" />
+                                    <Button Command="{Binding RefreshIpCommand}" Background="Transparent" BorderThickness="0"
+                                            Cursor="Hand" Margin="8,0,0,0" Padding="3" ToolTip="Refresh public IP &amp; GeoIP">
+                                        <Path Data="M 12,4 V 1 L 8,5 L 12,9 V 6 C 15.31,6 18,8.69 18,12 C 18,13.01 17.75,13.97 17.3,14.8 L 18.76,16.26 C 19.54,15.03 20,13.57 20,12 C 20,7.58 16.42,4 12,4 Z M 12,18 C 8.69,18 6,15.31 6,12 C 6,10.99 6.25,10.03 6.7,9.2 L 5.24,7.74 C 4.46,8.97 4,10.43 4,12 C 4,16.42 7.58,20 12,20 V 23 L 16,19 L 12,15 V 18 Z"
+                                              Fill="{StaticResource AccentCyan}" Width="12" Height="12" Stretch="Uniform" />
+                                    </Button>
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
+                    </DockPanel>
+                </Border>
+
+                <!-- Right: Server Picker + Protection Switches -->
+                <Grid Grid.Column="2">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="14" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+
+                    <!-- Location / Server Picker Card -->
+                    <Border Grid.Row="0" Style="{StaticResource Card}" Padding="16">
+                        <DockPanel>
+                            <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
+                                <Button DockPanel.Dock="Right" Style="{StaticResource SecondaryBtn}" Command="{Binding RaceNodesCommand}"
+                                        Padding="10,4" FontSize="11.5" ToolTip="Test latency &amp; pick fastest server">
+                                    <StackPanel Orientation="Horizontal">
+                                        <Path Data="M 13,2 L 3,14 H 10 L 9,22 L 19,10 H 12 L 13,2 Z"
+                                              Fill="{StaticResource AccentCyan}" Width="11" Height="11" Stretch="Uniform" Margin="0,0,5,0" VerticalAlignment="Center" />
+                                        <TextBlock Text="Fastest" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </Button>
+                                <TextBlock Text="Locations" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center" />
+                            </DockPanel>
+
+                            <Grid>
+                                <!-- Populated Server List -->
+                                <ListBox ItemsSource="{Binding Profiles}" SelectedItem="{Binding SelectedProfile}"
+                                         Background="Transparent" BorderThickness="0" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                                    <ListBox.ItemTemplate>
+                                        <DataTemplate>
+                                            <DockPanel>
+                                                <Image Source="{Binding FlagUri}" DockPanel.Dock="Left" Width="26" Height="18"
+                                                       Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"
+                                                       VerticalAlignment="Center" Margin="0,0,10,0" />
+                                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="8,0,0,0">
+                                                    <Border Background="#111620" BorderBrush="#283347" BorderThickness="1" CornerRadius="4" Padding="5,1" Margin="0,0,6,0">
+                                                        <TextBlock Text="{Binding ProtocolBadge}" FontSize="9.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}" />
+                                                    </Border>
+                                                    <TextBlock Text="{Binding LatencyLabel}" FontSize="11.5"
+                                                               Foreground="{StaticResource AccentCyan}" VerticalAlignment="Center" />
+                                                </StackPanel>
+                                                <StackPanel VerticalAlignment="Center">
+                                                    <TextBlock Text="{Binding Name}" FontSize="12.5" FontWeight="Medium" TextTrimming="CharacterEllipsis" />
+                                                    <TextBlock Text="{Binding Endpoint}" FontSize="11" Foreground="{StaticResource TextSecondary}" />
+                                                </StackPanel>
+                                            </DockPanel>
+                                        </DataTemplate>
+                                    </ListBox.ItemTemplate>
+                                </ListBox>
+
+                                <!-- Clean First-Launch Empty State CTA -->
+                                <Border Visibility="{Binding HasNoProfiles, Converter={StaticResource BoolToVis}}"
+                                        Background="#111620" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="10" Padding="18">
+                                    <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
+                                        <TextBlock Text="No servers added" FontSize="13.5" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,0,0,12" />
+                                        <Button Style="{StaticResource PrimaryBtn}" Content="+ Get Free WARP (WG)" Command="{Binding ProvisionFleetCommand}" Margin="0,0,0,8" />
+                                        <Button Style="{StaticResource SecondaryBtn}" Content="+ Multi-Country OpenVPN" Command="{Binding ProvisionOpenVpnFleetCommand}" />
+                                    </StackPanel>
+                                </Border>
+                            </Grid>
+                        </DockPanel>
+                    </Border>
+
+                    <!-- Clean Protection Toggles -->
+                    <Border Grid.Row="2" Style="{StaticResource Card}" Padding="16,12">
+                        <StackPanel>
+                            <TextBlock Text="Protection" FontSize="13.5" FontWeight="SemiBold" Margin="0,0,0,6" />
+                            <CheckBox Style="{StaticResource ToggleSwitch}" Content="Kill-Switch (Block Leaks)" IsChecked="{Binding KillSwitchEnabled}" Margin="0,2" />
+                            <CheckBox Style="{StaticResource ToggleSwitch}" Content="Bypass Local Network" IsChecked="{Binding SelectedBypassLan}" Margin="0,2" />
+                            <CheckBox Style="{StaticResource ToggleSwitch}" Content="Auto-Reconnect" IsChecked="{Binding AutoReconnectEnabled}" Margin="0,2" />
+                            <CheckBox Style="{StaticResource ToggleSwitch}" Content="Threat &amp; Ad Shield" IsChecked="{Binding ThreatShieldEnabled}" Margin="0,2" />
+                            <CheckBox Style="{StaticResource ToggleSwitch}" Content="App Block Guard (WFP)" IsChecked="{Binding AppGuardEnabled}" Margin="0,2" />
+                        </StackPanel>
+                    </Border>
+                </Grid>
+            </Grid>
+
+            <!-- TAB 2: SERVERS & IMPORT -->
+            <ScrollViewer x:Name="TabServers" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+                <StackPanel>
+                    <Border Style="{StaticResource Card}" Margin="0,0,0,14">
+                        <StackPanel>
+                            <DockPanel>
+                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                                    <Button Style="{StaticResource SecondaryBtn}" Content="Test Speed" Command="{Binding RaceNodesCommand}" Margin="0,0,6,0" />
+                                    <Button Style="{StaticResource SecondaryBtn}" Content="+ Country OVPN" Command="{Binding ProvisionOpenVpnFleetCommand}" Margin="0,0,6,0" />
+                                    <Button Style="{StaticResource PrimaryBtn}" Content="+ WARP" Command="{Binding ProvisionFleetCommand}" />
+                                </StackPanel>
+                                <TextBlock Text="Manage Servers" FontSize="16" FontWeight="SemiBold" VerticalAlignment="Center" />
+                            </DockPanel>
+                            <Grid Margin="0,12,0,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBox Grid.Column="0" Style="{StaticResource DarkInput}"
+                                         Text="{Binding DiscoveryQuery, UpdateSourceTrigger=PropertyChanged}"
+                                         Tag="Search country, protocol, or paste https:// repo URL (blank = all regions)"
+                                         Margin="0,0,8,0" />
+                                <Button Grid.Column="1" Style="{StaticResource SecondaryBtn}" Content="Find Online Configs"
+                                        Command="{Binding DiscoverOnlineConfigsCommand}" Padding="14,7" />
+                            </Grid>
+                            <TextBlock Text="{Binding DiscoveryStatusText}" FontSize="11.5" Foreground="{StaticResource TextSecondary}"
+                                       TextTrimming="CharacterEllipsis" Margin="0,6,0,0" />
+                        </StackPanel>
+                    </Border>
+
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="14" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+
+                        <Border Grid.Column="0" Style="{StaticResource Card}">
+                            <StackPanel>
+                                <DockPanel Margin="0,0,0,10">
+                                    <TextBlock Text="Saved Profiles" FontSize="13.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                                        <Button Style="{StaticResource SecondaryBtn}" Content="Export" Command="{Binding ExportConfCommand}" Padding="10,4" FontSize="11.5" Margin="0,0,6,0" />
+                                        <Button Style="{StaticResource SecondaryBtn}" Content="Delete" Command="{Binding DeleteProfileCommand}" Padding="10,4" FontSize="11.5" />
+                                    </StackPanel>
+                                </DockPanel>
+                                <ListBox ItemsSource="{Binding Profiles}" SelectedItem="{Binding SelectedProfile}"
+                                         ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                         Background="#111620" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" Height="210">
+                                    <ListBox.ItemTemplate>
+                                        <DataTemplate>
+                                            <DockPanel>
+                                                <Image Source="{Binding FlagUri}" DockPanel.Dock="Left" Width="24" Height="17"
+                                                       Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"
+                                                       VerticalAlignment="Center" Margin="0,0,10,0" />
+                                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                                                    <Border Background="#161C28" BorderBrush="#283347" BorderThickness="1" CornerRadius="4" Padding="5,1" Margin="0,0,6,0">
+                                                        <TextBlock Text="{Binding ProtocolBadge}" FontSize="9.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}" />
+                                                    </Border>
+                                                    <TextBlock Text="{Binding LatencyLabel}" Foreground="{StaticResource AccentCyan}" FontSize="11.5" VerticalAlignment="Center" />
+                                                </StackPanel>
+                                                <StackPanel>
+                                                    <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                                                    <TextBlock Text="{Binding Endpoint}" FontSize="11" Foreground="{StaticResource TextSecondary}" />
+                                                </StackPanel>
+                                            </DockPanel>
+                                        </DataTemplate>
+                                    </ListBox.ItemTemplate>
+                                </ListBox>
+
+                                <DockPanel Margin="0,12,0,4">
+                                    <TextBlock Text="Split-Tunnel Bypass" FontSize="12" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" />
+                                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                                        <Button Style="{StaticResource SecondaryBtn}" Content="ID Bank" Command="{Binding ApplyIdBypassPresetCommand}" Padding="7,3" FontSize="10.5" Margin="0,0,4,0" />
+                                        <Button Style="{StaticResource SecondaryBtn}" Content="Netflix/Stream" Command="{Binding ApplyStreamingBypassPresetCommand}" Padding="7,3" FontSize="10.5" Margin="0,0,4,0" />
+                                        <Button Style="{StaticResource SecondaryBtn}" Content="Clear" Command="{Binding ClearBypassDomainsCommand}" Padding="7,3" FontSize="10.5" />
+                                    </StackPanel>
+                                </DockPanel>
+                                <TextBox Style="{StaticResource DarkInput}" Text="{Binding SelectedBypassDomainsText, UpdateSourceTrigger=LostFocus}"
+                                         Tag="e.g. bca.co.id, netflix.com" Margin="0,0,0,8" />
+
+                                <TextBlock Text="Anti-DPI Obfs Key (Optional)" FontSize="12" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,4" />
+                                <TextBox Style="{StaticResource DarkInput}" Text="{Binding SelectedObfsKey, UpdateSourceTrigger=PropertyChanged}"
+                                         Tag="Leave empty unless using VortuVPN server obfs" />
+                            </StackPanel>
+                        </Border>
+
+                        <Border Grid.Column="2" Style="{StaticResource Card}">
+                            <StackPanel>
+                                <DockPanel Margin="0,0,0,10">
+                                    <Button DockPanel.Dock="Right" Style="{StaticResource SecondaryBtn}" Content="Browse File" Command="{Binding BrowseConfigFileCommand}" Padding="10,4" FontSize="11.5" />
+                                    <TextBlock Text="Import .conf / .ovpn" FontSize="13.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                </DockPanel>
+                                <TextBox Style="{StaticResource DarkInput}" Text="{Binding ImportProfileName, UpdateSourceTrigger=PropertyChanged}"
+                                         Tag="Profile name (optional)" Margin="0,0,0,8" />
+                                <Grid Margin="0,0,0,8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox Grid.Column="0" Style="{StaticResource DarkInput}" Text="{Binding ImportSubscriptionUrl, UpdateSourceTrigger=PropertyChanged}"
+                                             Tag="https://... raw config or subscription URL" Margin="0,0,6,0" />
+                                    <Button Grid.Column="1" Style="{StaticResource SecondaryBtn}" Content="Fetch" Command="{Binding ImportUrlCommand}" />
+                                </Grid>
+                                <UniformGrid Columns="2" Margin="0,0,0,8">
+                                    <TextBox Style="{StaticResource DarkInput}" Text="{Binding ImportOvpnUsername, UpdateSourceTrigger=PropertyChanged}"
+                                             Tag="Username (optional)" Margin="0,0,4,0" />
+                                    <TextBox Style="{StaticResource DarkInput}" Text="{Binding ImportOvpnPassword, UpdateSourceTrigger=PropertyChanged}"
+                                             Tag="Password (optional)" Margin="4,0,0,0" />
+                                </UniformGrid>
+                                <TextBox Style="{StaticResource DarkInput}" Text="{Binding ImportConfText, UpdateSourceTrigger=PropertyChanged}"
+                                         Tag="Paste WireGuard [Interface]/[Peer] or OpenVPN .ovpn text..."
+                                         VerticalContentAlignment="Top"
+                                         AcceptsReturn="True" VerticalScrollBarVisibility="Auto" Height="154" FontFamily="Consolas" FontSize="11.5" />
+                                <Button Style="{StaticResource PrimaryBtn}" Content="Import Config" Command="{Binding ImportConfCommand}" Margin="0,10,0,0" />
+                            </StackPanel>
+                        </Border>
+                    </Grid>
+                </StackPanel>
+            </ScrollViewer>
+
+            <!-- TAB 3: SPEED TEST -->
+            <ScrollViewer x:Name="TabSpeed" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+                <StackPanel>
+                    <Border Style="{StaticResource Card}" Margin="0,0,0,14">
+                        <StackPanel>
+                            <DockPanel Margin="0,0,0,14">
+                                <Button DockPanel.Dock="Right" Style="{StaticResource PrimaryBtn}" Content="Start Test" Command="{Binding RunSpeedTestCommand}" Margin="12,0,0,0" VerticalAlignment="Center" />
+                                <StackPanel>
+                                    <TextBlock Text="Speed Test" FontSize="16" FontWeight="SemiBold" />
+                                    <TextBlock Text="{Binding SpeedProgressText}" Foreground="{StaticResource TextSecondary}" FontSize="12"
+                                               TextTrimming="CharacterEllipsis" Margin="0,2,0,0" />
+                                </StackPanel>
+                            </DockPanel>
+                            <UniformGrid Columns="3">
+                                <Border Background="#111620" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="10" Padding="14" Margin="0,0,6,0">
+                                    <StackPanel>
+                                        <TextBlock Text="DOWNLOAD" FontSize="10.5" Foreground="{StaticResource TextSecondary}" />
+                                        <TextBlock Text="{Binding SpeedDownText}" FontSize="22" FontWeight="Bold" Foreground="{StaticResource AccentCyan}" Margin="0,4,0,0" />
+                                    </StackPanel>
+                                </Border>
+                                <Border Background="#111620" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="10" Padding="14" Margin="3,0,3,0">
+                                    <StackPanel>
+                                        <TextBlock Text="UPLOAD" FontSize="10.5" Foreground="{StaticResource TextSecondary}" />
+                                        <TextBlock Text="{Binding SpeedUpText}" FontSize="22" FontWeight="Bold" Foreground="{StaticResource AccentEmerald}" Margin="0,4,0,0" />
+                                    </StackPanel>
+                                </Border>
+                                <Border Background="#111620" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="10" Padding="14" Margin="6,0,0,0">
+                                    <StackPanel>
+                                        <TextBlock Text="PING &amp; JITTER" FontSize="10.5" Foreground="{StaticResource TextSecondary}" />
+                                        <TextBlock Text="{Binding SpeedPingText}" FontSize="22" FontWeight="Bold" Foreground="{StaticResource TextPrimary}" Margin="0,4,0,0" />
+                                    </StackPanel>
+                                </Border>
+                            </UniformGrid>
+                        </StackPanel>
+                    </Border>
+
+                    <Border Style="{StaticResource Card}" Margin="0,0,0,14">
+                        <StackPanel>
+                            <DockPanel Margin="0,0,0,8">
+                                <TextBlock Text="Streaming Readiness (Netflix · YouTube 4K · Disney+ · Twitch)" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                <Button Style="{StaticResource SecondaryBtn}" Content="Check Streaming" Command="{Binding RunStreamingAuditCommand}" HorizontalAlignment="Right" Padding="10,4" FontSize="11.5" />
+                            </DockPanel>
+                            <TextBox Style="{StaticResource DarkInput}" Text="{Binding StreamingAuditText, Mode=OneWay}" IsReadOnly="True"
+                                     AcceptsReturn="True" Height="96" FontFamily="Consolas" FontSize="11.5" VerticalScrollBarVisibility="Auto" />
+                        </StackPanel>
+                    </Border>
+
+                    <Border Style="{StaticResource Card}" Margin="0,0,0,14">
+                        <StackPanel>
+                            <DockPanel Margin="0,0,0,8">
+                                <TextBlock Text="Active DNS Resolvers" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                <Button Style="{StaticResource SecondaryBtn}" Content="Check" Command="{Binding CheckDnsCommand}" HorizontalAlignment="Right" Padding="10,4" FontSize="11.5" />
+                            </DockPanel>
+                            <TextBox Style="{StaticResource DarkInput}" Text="{Binding DnsSummaryText, Mode=OneWay}" IsReadOnly="True"
+                                     AcceptsReturn="True" Height="78" FontFamily="Consolas" FontSize="11.5" VerticalScrollBarVisibility="Auto" />
+                        </StackPanel>
+                    </Border>
+
+                    <Border Style="{StaticResource Card}">
+                        <StackPanel>
+                            <DockPanel Margin="0,0,0,8">
+                                <TextBlock Text="Routing Table" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                <Button Style="{StaticResource SecondaryBtn}" Content="Refresh" Command="{Binding RefreshRoutesCommand}" HorizontalAlignment="Right" Padding="10,4" FontSize="11.5" />
+                            </DockPanel>
+                            <TextBox Style="{StaticResource DarkInput}" Text="{Binding RouteTableText}" IsReadOnly="True"
+                                     AcceptsReturn="True" Height="160" FontFamily="Consolas" FontSize="11.5" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" />
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </ScrollViewer>
+
+            <!-- TAB 4: SETTINGS, SELF-HOSTED & LOGS -->
+            <ScrollViewer x:Name="TabSettings" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+                <StackPanel>
+                    <Grid Margin="0,0,0,14">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="14" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+
+                        <!-- DNS & Speed MTU Tuning -->
+                        <Border Grid.Column="0" Style="{StaticResource Card}">
+                            <StackPanel>
+                                <TextBlock Text="DNS &amp; Tunnel Tuning" FontSize="14" FontWeight="SemiBold" Margin="0,0,0,12" />
+                                <TextBlock Text="DNS Resolver Preset" FontSize="12" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,4" />
+                                <ComboBox ItemsSource="{Binding DnsPresetOptions}" SelectedItem="{Binding SelectedDnsPreset}" Margin="0,0,0,12" />
+
+                                <TextBlock Text="Tunnel MTU (Packet Size)" FontSize="12" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,4" />
+                                <ComboBox ItemsSource="{Binding MtuPresetOptions}" SelectedItem="{Binding SelectedMtuPreset}" />
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Background Service Control -->
+                        <Border Grid.Column="2" Style="{StaticResource Card}">
+                            <StackPanel>
+                                <TextBlock Text="Background Service (Zero-UAC)" FontSize="14" FontWeight="SemiBold" Margin="0,0,0,6" />
+                                <TextBlock Text="{Binding ServiceStatusText}" FontSize="12.5" Foreground="{StaticResource AccentCyan}" Margin="0,0,0,4" />
+                                <TextBlock Text="{Binding AdapterInfo}" FontSize="11.5" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,14" />
+                                <UniformGrid Columns="2">
+                                    <Button Style="{StaticResource PrimaryBtn}" Content="Install Service" Command="{Binding InstallServiceCommand}" Margin="0,0,6,0" />
+                                    <Button Style="{StaticResource SecondaryBtn}" Content="Remove Service" Command="{Binding UninstallServiceCommand}" Margin="6,0,0,0" />
+                                </UniformGrid>
+                            </StackPanel>
+                        </Border>
+                    </Grid>
+
+                    <!-- Self-Hosted Server Generator -->
+                    <Border Style="{StaticResource Card}" Margin="0,0,0,14">
+                        <StackPanel>
+                            <TextBlock Text="Self-Hosted Server Generator" FontSize="14" FontWeight="SemiBold" Margin="0,0,0,10" />
+                            <UniformGrid Columns="5" Margin="0,0,0,10">
+                                <StackPanel Margin="0,0,6,0">
+                                    <TextBlock Text="VPS IP" FontSize="11" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,3" />
+                                    <TextBox Style="{StaticResource DarkInput}" Text="{Binding ServerPublicIp, UpdateSourceTrigger=PropertyChanged}" />
+                                </StackPanel>
+                                <StackPanel Margin="0,0,6,0">
+                                    <TextBlock Text="UDP Port" FontSize="11" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,3" />
+                                    <TextBox Style="{StaticResource DarkInput}" Text="{Binding ServerPortText, UpdateSourceTrigger=PropertyChanged}" />
+                                </StackPanel>
+                                <StackPanel Margin="0,0,6,0">
+                                    <TextBlock Text="WAN Interface" FontSize="11" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,3" />
+                                    <TextBox Style="{StaticResource DarkInput}" Text="{Binding ServerWanIface, UpdateSourceTrigger=PropertyChanged}" />
+                                </StackPanel>
+                                <StackPanel Margin="0,0,6,0">
+                                    <TextBlock Text="Obfs Key" FontSize="11" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,3" />
+                                    <TextBox Style="{StaticResource DarkInput}" Text="{Binding ServerObfsKey, UpdateSourceTrigger=PropertyChanged}" />
+                                </StackPanel>
+                                <Button Style="{StaticResource PrimaryBtn}" Content="Generate" Command="{Binding GenerateServerBundleCommand}" VerticalAlignment="Bottom" />
+                            </UniformGrid>
+                            <UniformGrid Columns="2">
+                                <TextBox Style="{StaticResource DarkInput}" Text="{Binding GeneratedServerJson}" IsReadOnly="True"
+                                         AcceptsReturn="True" Height="96" FontFamily="Consolas" FontSize="11" VerticalScrollBarVisibility="Auto" Margin="0,0,6,0" />
+                                <TextBox Style="{StaticResource DarkInput}" Text="{Binding GeneratedDeployCmds}" IsReadOnly="True"
+                                         AcceptsReturn="True" Height="96" FontFamily="Consolas" FontSize="11" VerticalScrollBarVisibility="Auto" Margin="6,0,0,0" />
+                            </UniformGrid>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Smart App Block & Threat Shield -->
+                    <Border Style="{StaticResource Card}" Margin="0,0,0,14">
+                        <StackPanel>
+                            <Grid Margin="0,0,0,12">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="14" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+
+                                <!-- Per-App Kernel WFP Guard -->
+                                <StackPanel Grid.Column="0">
+                                    <DockPanel Margin="0,0,0,6">
+                                        <TextBlock DockPanel.Dock="Right" Text="{Binding AppGuardSummary}" FontSize="11" Foreground="{StaticResource AccentCyan}" VerticalAlignment="Center" />
+                                        <TextBlock Text="Per-App WFP Guard" FontSize="13.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                    </DockPanel>
+                                    <UniformGrid Columns="3" Margin="0,0,0,8">
+                                        <Button Style="{StaticResource SecondaryBtn}" Content="+ Block .exe" Command="{Binding AddBlockedAppCommand}" Margin="0,0,4,0" Padding="8,5" FontSize="11.5" />
+                                        <Button Style="{StaticResource SecondaryBtn}" Content="+ VPN-Only" Command="{Binding AddVpnOnlyAppCommand}" Margin="2,0" Padding="8,5" FontSize="11.5" />
+                                        <Button Style="{StaticResource SecondaryBtn}" Content="Clear" Command="{Binding ClearAppGuardCommand}" Margin="4,0,0,0" Padding="8,5" FontSize="11.5" />
+                                    </UniformGrid>
+                                    <TextBox Style="{StaticResource DarkInput}" Text="{Binding AppGuardRulesText, Mode=OneWay}" IsReadOnly="True"
+                                             AcceptsReturn="True" Height="74" FontFamily="Consolas" FontSize="11" VerticalScrollBarVisibility="Auto" />
+                                </StackPanel>
+
+                                <!-- Malware / Tracker / Telemetry Shield -->
+                                <StackPanel Grid.Column="2">
+                                    <DockPanel Margin="0,0,0,6">
+                                        <TextBlock DockPanel.Dock="Right" Text="{Binding ShieldSummary}" FontSize="11" Foreground="{StaticResource AccentEmerald}" VerticalAlignment="Center" />
+                                        <TextBlock Text="Threat &amp; Ad Shield" FontSize="13.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                    </DockPanel>
+                                    <Grid Margin="0,0,0,8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox Grid.Column="0" Style="{StaticResource DarkInput}"
+                                                 Text="{Binding CustomBlockedDomainsText, UpdateSourceTrigger=PropertyChanged}"
+                                                 Tag="Custom block domains (e.g. ads.example.com)" Margin="0,0,6,0" />
+                                        <Button Grid.Column="1" Style="{StaticResource SecondaryBtn}" Content="Apply" Command="{Binding ApplyShieldDomainsCommand}" Padding="10,5" FontSize="11.5" />
+                                    </Grid>
+                                    <TextBox Style="{StaticResource DarkInput}" Text="{Binding ShieldRecentText, Mode=OneWay}" IsReadOnly="True"
+                                             AcceptsReturn="True" Height="74" FontFamily="Consolas" FontSize="11" VerticalScrollBarVisibility="Auto" />
+                                </StackPanel>
+                            </Grid>
+
+                            <Border BorderBrush="#1F2838" BorderThickness="0,1,0,0" Padding="0,10,0,0">
+                                <StackPanel>
+                                    <DockPanel Margin="0,0,0,6">
+                                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                                            <Button Style="{StaticResource SecondaryBtn}" Content="Clear MOTW" Command="{Binding UnblockMotwCommand}" Padding="10,4" FontSize="11" Margin="0,0,6,0"
+                                                    ToolTip="Remove Zone.Identifier Mark-of-the-Web flag from downloaded local binaries" />
+                                            <Button Style="{StaticResource SecondaryBtn}" Content="Audit Signatures" Command="{Binding AuditSmartAppCommand}" Padding="10,4" FontSize="11" />
+                                        </StackPanel>
+                                        <TextBlock Text="Windows Smart App Control &amp; Binary Integrity" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                    </DockPanel>
+                                    <TextBox Style="{StaticResource DarkInput}" Text="{Binding SmartAppAuditText, Mode=OneWay}" IsReadOnly="True"
+                                             AcceptsReturn="True" Height="92" FontFamily="Consolas" FontSize="11" VerticalScrollBarVisibility="Auto" />
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Logs -->
+                    <Border Style="{StaticResource Card}">
+                        <StackPanel>
+                            <TextBlock Text="Engine Activity Log" FontSize="13" FontWeight="SemiBold" Margin="0,0,0,8" />
+                            <ListBox ItemsSource="{Binding Logs}" Background="#111620" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1"
+                                     Height="135" FontFamily="Consolas" FontSize="11.5" Foreground="#CBD5E1" />
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </ScrollViewer>
+        </Grid>
+    </Grid>
+</Window>
