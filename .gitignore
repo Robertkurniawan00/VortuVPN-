@@ -46,6 +46,9 @@ venv/
 .venv/
 env/
 
+# Browser Extension Caches
+_metadata/
+
 # Logs & Temporary Files
 *.log
 *.tmp
