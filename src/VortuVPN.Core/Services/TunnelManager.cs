@@ -157,8 +157,46 @@ public sealed class TunnelManager : IAsyncDisposable
         bool isAdmin = Win32Network.IsRunningElevated();
         if (requireTunnelPrivileges && !isAdmin)
         {
-            // Portable mode without service installed: launch elevated core process via single UAC prompt
-            Log("Requesting one-time UAC elevation for Wintun tunnel core (install Background Service to avoid UAC)...");
+            Log("Requesting UAC elevation to ensure VortuVPNCore background service (LocalSystem) is active...");
+            try
+            {
+                var psiInstall = new ProcessStartInfo
+                {
+                    FileName = _coreExePath,
+                    Arguments = "service install",
+                    WorkingDirectory = Path.GetDirectoryName(_coreExePath) ?? AppContext.BaseDirectory,
+                    UseShellExecute = true,
+                    Verb = "runas",
+                    WindowStyle = ProcessWindowStyle.Hidden
+                };
+                using var pInstall = Process.Start(psiInstall);
+                pInstall?.WaitForExit(6000);
+
+                var psiStart = new ProcessStartInfo
+                {
+                    FileName = _coreExePath,
+                    Arguments = "service start",
+                    WorkingDirectory = Path.GetDirectoryName(_coreExePath) ?? AppContext.BaseDirectory,
+                    UseShellExecute = true,
+                    Verb = "runas",
+                    WindowStyle = ProcessWindowStyle.Hidden
+                };
+                using var pStart = Process.Start(psiStart);
+                pStart?.WaitForExit(6000);
+
+                if (await WaitForPipeAsync(ct).ConfigureAwait(false))
+                {
+                    Log("VortuVPNCore Windows Service (LocalSystem) active and connected.");
+                    return;
+                }
+            }
+            catch (Exception ex)
+            {
+                Log($"[notice] Service auto-elevation: {ex.Message}, falling back to elevated process...");
+            }
+
+            // Fallback: portable elevated process
+            Log("Launching elevated portable core process...");
             _coreProcess = new Process
             {
                 StartInfo = new ProcessStartInfo

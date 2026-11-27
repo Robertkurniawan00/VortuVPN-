@@ -62,13 +62,13 @@ if (-not (Test-Path $WintunSrc)) {
 }
 Copy-Item $WintunSrc (Join-Path $DistWin "wintun.dll") -Force
 
-Write-Host "[2b/5] Staging portable OpenVPN 2.7 runtime + Wintun support..." -ForegroundColor Cyan
+Write-Host "[2b/5] Staging portable OpenVPN 2.6 runtime + Wintun support..." -ForegroundColor Cyan
 $OvpnMsiDir = Join-Path $Root ".tools\openvpn_msi"
 $OvpnBinSrc = Join-Path $OvpnMsiDir "OpenVPN\bin"
 if (-not (Test-Path (Join-Path $OvpnBinSrc "openvpn.exe"))) {
     New-Item -ItemType Directory -Force -Path $OvpnMsiDir | Out-Null
-    $OvpnMsi = Join-Path $env:TEMP "openvpn-2.7.9.msi"
-    Invoke-WebRequest -Uri "https://swupdate.openvpn.org/community/releases/OpenVPN-2.7.9-I002-amd64.msi" -OutFile $OvpnMsi -UseBasicParsing
+    $OvpnMsi = Join-Path $env:TEMP "openvpn-2.6.14.msi"
+    Invoke-WebRequest -Uri "https://swupdate.openvpn.net/community/releases/OpenVPN-2.6.14-I001-amd64.msi" -OutFile $OvpnMsi -UseBasicParsing
     $msiProc = Start-Process -FilePath "msiexec.exe" -ArgumentList "/a `"$OvpnMsi`" /qn TARGETDIR=`"$OvpnMsiDir`"" -Wait -PassThru
     Remove-Item -Force $OvpnMsi -ErrorAction SilentlyContinue
     if ($msiProc.ExitCode -ne 0 -or -not (Test-Path (Join-Path $OvpnBinSrc "openvpn.exe"))) {

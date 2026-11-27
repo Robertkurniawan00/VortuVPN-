@@ -20,6 +20,7 @@ import (
 	"github.com/vortuvpn/engine/internal/netcfg"
 	"golang.org/x/sys/windows"
 	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
+	"golang.zx2c4.com/wintun"
 )
 
 type Stats struct {
@@ -35,11 +36,12 @@ type Stats struct {
 }
 
 type Runner struct {
-	mu      sync.Mutex
-	cmd     *exec.Cmd
-	mgmt    net.Conn
-	tempDir string
-	stats   Stats
+	mu            sync.Mutex
+	cmd           *exec.Cmd
+	mgmt          net.Conn
+	wintunAdapter *wintun.Adapter
+	tempDir       string
+	stats         Stats
 
 	prevAt      time.Time
 	prevRx      uint64
@@ -114,6 +116,7 @@ func SanitizeConfig(rawOvpn string, mgmtPort int, authFilePath string, hasLegacy
 		"management-hold":      true,
 		"auth-user-pass":       true,
 		"windows-driver":       true,
+		"dev-node":             true,
 		"rcvbuf":               true,
 		"sndbuf":               true,
 		"block-outside-dns":    true,
@@ -158,6 +161,7 @@ func SanitizeConfig(rawOvpn string, mgmtPort int, authFilePath string, hasLegacy
 	b.WriteString("\n# VortuVPN Runtime Managed Directives\n")
 	if !hasTap {
 		b.WriteString("windows-driver wintun\n")
+		b.WriteString("dev-node VortuVPN-OVPN\n")
 	}
 	if hasLegacyProvider {
 		b.WriteString("providers legacy default\n")
@@ -239,9 +243,35 @@ func Start(rawOvpn, username, password string, dnsOverrides []string, bypassCIDR
 	_, legErr := os.Stat(legacyPath)
 	hasLegacy := legErr == nil
 
+	hasTap := false
+	for _, l := range strings.Split(rawOvpn, "\n") {
+		f := strings.Fields(strings.ToLower(strings.TrimSpace(l)))
+		if len(f) >= 2 && f[0] == "dev" && f[1] == "tap" {
+			hasTap = true
+			break
+		}
+	}
+
+	var tunAdapter *wintun.Adapter
+	if !hasTap {
+		adapterName := "VortuVPN-OVPN"
+		if existing, err := wintun.OpenAdapter(adapterName); err == nil {
+			_ = existing.Close()
+		}
+		ad, err := wintun.CreateAdapter(adapterName, "Wintun", nil)
+		if err == nil {
+			tunAdapter = ad
+		} else {
+			log.Printf("[ovpn] wintun.CreateAdapter notice: %v", err)
+		}
+	}
+
 	sanitized := SanitizeConfig(rawOvpn, mgmtPort, authPath, hasLegacy, dnsOverrides)
 	cfgPath := filepath.Join(tmpDir, "client.ovpn")
 	if err := os.WriteFile(cfgPath, []byte(sanitized), 0o600); err != nil {
+		if tunAdapter != nil {
+			_ = tunAdapter.Close()
+		}
 		_ = os.RemoveAll(tmpDir)
 		return nil, err
 	}
@@ -257,16 +287,20 @@ func Start(rawOvpn, username, password string, dnsOverrides []string, bypassCIDR
 	stderrPipe, _ := cmd.StderrPipe()
 
 	if err := cmd.Start(); err != nil {
+		if tunAdapter != nil {
+			_ = tunAdapter.Close()
+		}
 		_ = os.RemoveAll(tmpDir)
 		return nil, fmt.Errorf("start openvpn.exe: %w", err)
 	}
 
 	r := &Runner{
-		cmd:     cmd,
-		tempDir: tmpDir,
-		stats:   Stats{State: "Connecting"},
-		doneCh:  make(chan struct{}),
-		onExit:  onExit,
+		cmd:           cmd,
+		wintunAdapter: tunAdapter,
+		tempDir:       tmpDir,
+		stats:         Stats{State: "Connecting"},
+		doneCh:        make(chan struct{}),
+		onExit:        onExit,
 	}
 
 	// Drain stdout/stderr pipes cleanly BEFORE cmd.Wait() so pipe FDs are never closed mid-read.
@@ -280,10 +314,12 @@ func Start(rawOvpn, username, password string, dnsOverrides []string, bypassCIDR
 			sc := bufio.NewScanner(rd)
 			for sc.Scan() {
 				line := sc.Text()
-				if strings.Contains(line, "AUTH_FAILED") || strings.Contains(line, "ERROR") || strings.Contains(line, "FATAL") {
+				if strings.Contains(line, "AUTH_FAILED") || strings.Contains(line, "ERROR") || strings.Contains(line, "FATAL") || strings.Contains(line, "Exiting due to fatal") {
 					log.Printf("[%s] %s", tag, line)
 					r.mu.Lock()
-					r.stats.LastError = line
+					if r.stats.LastError == "" || strings.Contains(line, "FATAL") || strings.Contains(line, "Exiting") {
+						r.stats.LastError = line
+					}
 					r.mu.Unlock()
 				}
 			}
@@ -299,6 +335,10 @@ func Start(rawOvpn, username, password string, dnsOverrides []string, bypassCIDR
 		r.closeOnce.Do(func() { close(r.doneCh) })
 		var unexpectedDisconnect bool
 		r.mu.Lock()
+		if r.wintunAdapter != nil {
+			_ = r.wintunAdapter.Close()
+			r.wintunAdapter = nil
+		}
 		if r.stats.State == "Connecting" {
 			r.stats.State = "Error"
 			if r.stats.LastError == "" {
@@ -344,7 +384,7 @@ func Start(rawOvpn, username, password string, dnsOverrides []string, bypassCIDR
 	connectedCh := make(chan string, 2)
 	go r.readManagementLoop(mgmtConn, connectedCh)
 
-	_, _ = fmt.Fprintf(mgmtConn, "state on\nbytecount 1\nhold release\n")
+	_, _ = fmt.Fprintf(mgmtConn, "state on\r\nbytecount 1\r\nhold release\r\n")
 
 	select {
 	case res := <-connectedCh:
@@ -359,9 +399,9 @@ func Start(rawOvpn, username, password string, dnsOverrides []string, bypassCIDR
 			msg = "openvpn disconnected during handshake"
 		}
 		return nil, fmt.Errorf("%s", msg)
-	case <-time.After(20 * time.Second):
+	case <-time.After(35 * time.Second):
 		_ = r.Stop()
-		return nil, fmt.Errorf("OpenVPN connection timed out after 20s")
+		return nil, fmt.Errorf("OpenVPN connection timed out after 35s")
 	}
 
 	st := r.Stats()
@@ -452,6 +492,17 @@ func (r *Runner) readManagementLoop(conn net.Conn, connectedCh chan<- string) {
 				}
 			}
 		}
+	}
+
+	r.mu.Lock()
+	errLine := r.stats.LastError
+	state := r.stats.State
+	r.mu.Unlock()
+	if !notified {
+		if errLine == "" {
+			errLine = fmt.Sprintf("OpenVPN disconnected during handshake (state: %s)", state)
+		}
+		signalOnce(errLine)
 	}
 }
 
@@ -580,6 +631,13 @@ func (r *Runner) Stop() error {
 		if tmpDir != "" {
 			_ = os.RemoveAll(tmpDir)
 		}
+
+		r.mu.Lock()
+		if r.wintunAdapter != nil {
+			_ = r.wintunAdapter.Close()
+			r.wintunAdapter = nil
+		}
+		r.mu.Unlock()
 	})
 	return nil
 }
