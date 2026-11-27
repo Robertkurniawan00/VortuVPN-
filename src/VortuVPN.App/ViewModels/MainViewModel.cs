@@ -813,6 +813,16 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             added++;
         }
 
+        var sorted = Profiles.OrderBy(x => x.LastLatencyMs ?? double.MaxValue).ToList();
+        for (int targetIdx = 0; targetIdx < sorted.Count; targetIdx++)
+        {
+            int curIdx = Profiles.IndexOf(sorted[targetIdx]);
+            if (curIdx >= 0 && curIdx != targetIdx)
+            {
+                Profiles.Move(curIdx, targetIdx);
+            }
+        }
+
         if (!IsConnected && !IsConnecting)
         {
             SelectedProfile = Profiles.FirstOrDefault();

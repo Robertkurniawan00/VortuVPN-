@@ -68,8 +68,16 @@ public static class VpnGateDirectoryService
                 bool isTcp = profile.Region.Contains("TCP", StringComparison.OrdinalIgnoreCase)
                              || ovpnText.Contains("proto tcp", StringComparison.OrdinalIgnoreCase);
                 profile.Region = countryLong;
+                if (HasActiveAuthUserPass(ovpnText))
+                {
+                    profile.Username = "vpn";
+                    profile.Password = "vpn";
+                }
                 if (ping > 0) profile.LastLatencyMs = ping;
-                parsed.Add((profile, score, mbps, isTcp));
+                if (isTcp)
+                {
+                    parsed.Add((profile, score, mbps, true));
+                }
             }
             catch
             {
@@ -101,14 +109,13 @@ public static class VpnGateDirectoryService
             {
                 if (item.IsTcp)
                 {
-                    double? rtt = await ProbeTcpEndpointAsync(item.Profile.Endpoint, 1200, ct).ConfigureAwait(false);
+                    double? rtt = await ProbeTcpEndpointAsync(item.Profile.Endpoint, 1500, ct).ConfigureAwait(false);
                     if (!rtt.HasValue) return (Keep: false, Item: item);
                     item.Profile.LastLatencyMs = rtt.Value;
                     return (Keep: true, Item: item);
                 }
 
-                // Only retain UDP-only relays as fallback when country lacks TCP relays and score is strong.
-                return (Keep: item.SpeedMbps >= 10, Item: item);
+                return (Keep: false, Item: item);
             }
             finally
             {
@@ -190,5 +197,23 @@ public static class VpnGateDirectoryService
         }
         cols.Add(cur.ToString());
         return cols;
+    }
+
+    public static bool HasActiveAuthUserPass(string ovpnText)
+    {
+        if (string.IsNullOrWhiteSpace(ovpnText)) return false;
+        using var reader = new StringReader(ovpnText);
+        string? line;
+        while ((line = reader.ReadLine()) != null)
+        {
+            var trimmed = line.Trim();
+            if (trimmed.StartsWith('#') || trimmed.StartsWith(';')) continue;
+            var parts = trimmed.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length > 0 && parts[0].Equals("auth-user-pass", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 }

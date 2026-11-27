@@ -396,7 +396,7 @@ public sealed class TunnelManager : IAsyncDisposable
             .FirstOrDefault() ?? list[0];
     }
 
-    private static async Task<double?> MeasureEndpointLatencyAsync(string endpoint, bool preferTcpPort = false, CancellationToken ct = default)
+    public static async Task<double?> MeasureEndpointLatencyAsync(string endpoint, bool preferTcpPort = false, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(endpoint)) return null;
         int colon = endpoint.LastIndexOf(':');
@@ -411,22 +411,19 @@ public sealed class TunnelManager : IAsyncDisposable
 
             if (preferTcpPort)
             {
-                try
-                {
-                    var swTcp = Stopwatch.StartNew();
-                    using var tcpDirect = new TcpClient();
-                    using var linkedTcp = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                    linkedTcp.CancelAfter(1500);
-                    await tcpDirect.ConnectAsync(ip, port, linkedTcp.Token).ConfigureAwait(false);
-                    swTcp.Stop();
-                    return Math.Round(Math.Max(1.0, swTcp.Elapsed.TotalMilliseconds), 0);
-                }
-                catch
-                {
-                    // Fall through to ICMP if UDP-only OpenVPN port
-                }
+                // Strict TCP probe to the EXACT destination port.
+                // If the VPN port is closed, firewalled, or drops SYN, the server is NOT reachable.
+                // Never fall through to ICMP ping or arbitrary port 443 — no fake reachability.
+                var swTcp = Stopwatch.StartNew();
+                using var tcpDirect = new TcpClient();
+                using var linkedTcp = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                linkedTcp.CancelAfter(1500);
+                await tcpDirect.ConnectAsync(ip, port, linkedTcp.Token).ConfigureAwait(false);
+                swTcp.Stop();
+                return Math.Round(Math.Max(1.0, swTcp.Elapsed.TotalMilliseconds), 0);
             }
 
+            // UDP (WireGuard): probe host reachability via ICMP ping.
             using var ping = new System.Net.NetworkInformation.Ping();
             for (int attempt = 0; attempt < 2; attempt++)
             {
@@ -437,13 +434,7 @@ public sealed class TunnelManager : IAsyncDisposable
                     return Math.Max(1.0, reply.RoundtripTime);
             }
 
-            var sw = Stopwatch.StartNew();
-            using var tcp = new TcpClient();
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            linked.CancelAfter(1500);
-            await tcp.ConnectAsync(ip, 443, linked.Token).ConfigureAwait(false);
-            sw.Stop();
-            return Math.Round(Math.Max(1.0, sw.Elapsed.TotalMilliseconds), 0);
+            return null;
         }
         catch
         {

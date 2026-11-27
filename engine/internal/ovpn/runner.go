@@ -84,6 +84,24 @@ func FindOpenVpnBinary() (string, error) {
 	return "", fmt.Errorf("openvpn.exe not found (run build.ps1 to bundle portable OpenVPN 2.7)")
 }
 
+// HasActiveAuthUserPass reports whether the raw OpenVPN config contains an uncommented auth-user-pass directive.
+func HasActiveAuthUserPass(rawOvpn string) bool {
+	cleaned := strings.ReplaceAll(rawOvpn, "\r\r\n", "\n")
+	cleaned = strings.ReplaceAll(cleaned, "\r\n", "\n")
+	cleaned = strings.ReplaceAll(cleaned, "\r", "\n")
+	for _, l := range strings.Split(cleaned, "\n") {
+		trimmed := strings.TrimSpace(l)
+		if strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
+			continue
+		}
+		fields := strings.Fields(strings.ToLower(trimmed))
+		if len(fields) > 0 && fields[0] == "auth-user-pass" {
+			return true
+		}
+	}
+	return false
+}
+
 // SanitizeConfig strips dangerous hook directives and injects safe Wintun + 4MB streaming flags.
 func SanitizeConfig(rawOvpn string, mgmtPort int, authFilePath string, hasLegacyProvider bool, dnsOverrides []string) string {
 	var b strings.Builder
@@ -134,8 +152,12 @@ func SanitizeConfig(rawOvpn string, mgmtPort int, authFilePath string, hasLegacy
 		}
 	}
 
-	lines := strings.Split(strings.ReplaceAll(rawOvpn, "\r\n", "\n"), "\n")
+	cleanedOvpn := strings.ReplaceAll(rawOvpn, "\r\r\n", "\n")
+	cleanedOvpn = strings.ReplaceAll(cleanedOvpn, "\r\n", "\n")
+	cleanedOvpn = strings.ReplaceAll(cleanedOvpn, "\r", "\n")
+	lines := strings.Split(cleanedOvpn, "\n")
 	for _, rawLine := range lines {
+		rawLine = strings.TrimRight(rawLine, "\r\n")
 		trimmed := strings.TrimSpace(rawLine)
 		fields := strings.Fields(strings.ToLower(trimmed))
 		if len(fields) > 0 {
@@ -228,8 +250,16 @@ func Start(rawOvpn, username, password string, dnsOverrides []string, bypassCIDR
 
 	cleanUser := strings.NewReplacer("\r", "", "\n", "").Replace(strings.TrimSpace(username))
 	cleanPass := strings.NewReplacer("\r", "", "\n", "").Replace(password)
+
+	needsAuth := HasActiveAuthUserPass(rawOvpn) || cleanUser != "" || strings.TrimSpace(cleanPass) != ""
+	if needsAuth && cleanUser == "" && strings.TrimSpace(cleanPass) == "" {
+		// Default to standard VPNGate / SoftEther guest credentials if active auth-user-pass is requested
+		cleanUser = "vpn"
+		cleanPass = "vpn"
+	}
+
 	authPath := ""
-	if cleanUser != "" || strings.TrimSpace(cleanPass) != "" {
+	if needsAuth && (cleanUser != "" || strings.TrimSpace(cleanPass) != "") {
 		authPath = filepath.Join(tmpDir, "auth.txt")
 		authContent := cleanUser + "\n" + cleanPass + "\n"
 		if err := os.WriteFile(authPath, []byte(authContent), 0o600); err != nil {
@@ -303,6 +333,21 @@ func Start(rawOvpn, username, password string, dnsOverrides []string, bypassCIDR
 		onExit:        onExit,
 	}
 
+	connectedCh := make(chan string, 8)
+	var signalOnceMu sync.Mutex
+	notified := false
+	signalOnce := func(val string) {
+		signalOnceMu.Lock()
+		defer signalOnceMu.Unlock()
+		if !notified {
+			notified = true
+			select {
+			case connectedCh <- val:
+			default:
+			}
+		}
+	}
+
 	// Drain stdout/stderr pipes cleanly BEFORE cmd.Wait() so pipe FDs are never closed mid-read.
 	var drainWg sync.WaitGroup
 	drain := func(tag string, pipe any) {
@@ -321,6 +366,11 @@ func Start(rawOvpn, username, password string, dnsOverrides []string, bypassCIDR
 						r.stats.LastError = line
 					}
 					r.mu.Unlock()
+				}
+				if strings.Contains(line, "AUTH_FAILED") {
+					signalOnce("Authentication failed: invalid credentials or certificate rejected by VPN server")
+				} else if strings.Contains(line, "Exiting due to fatal") {
+					signalOnce(line)
 				}
 			}
 		}
@@ -381,8 +431,7 @@ func Start(rawOvpn, username, password string, dnsOverrides []string, bypassCIDR
 	r.mgmt = mgmtConn
 	r.mu.Unlock()
 
-	connectedCh := make(chan string, 2)
-	go r.readManagementLoop(mgmtConn, connectedCh)
+	go r.readManagementLoop(mgmtConn, signalOnce)
 
 	_, _ = fmt.Fprintf(mgmtConn, "state on\r\nbytecount 1\r\nhold release\r\n")
 
@@ -410,19 +459,8 @@ func Start(rawOvpn, username, password string, dnsOverrides []string, bypassCIDR
 	return r, nil
 }
 
-func (r *Runner) readManagementLoop(conn net.Conn, connectedCh chan<- string) {
+func (r *Runner) readManagementLoop(conn net.Conn, signalOnce func(string)) {
 	sc := bufio.NewScanner(conn)
-	notified := false
-	signalOnce := func(val string) {
-		if !notified {
-			notified = true
-			select {
-			case connectedCh <- val:
-			default:
-			}
-		}
-	}
-
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if strings.HasPrefix(line, ">STATE:") {
@@ -457,6 +495,14 @@ func (r *Runner) readManagementLoop(conn net.Conn, connectedCh chan<- string) {
 						r.stats.LastError = "OpenVPN exiting: " + reason
 						signalOnce(r.stats.LastError)
 					}
+				case "RECONNECTING":
+					reason := "reconnecting"
+					if len(parts) >= 3 {
+						reason = parts[2]
+					}
+					r.stats.LastError = "Reconnecting: " + reason
+				case "WAIT", "TCP_CONNECT", "AUTH", "GET_CONFIG", "ASSIGN_IP":
+					r.stats.State = "Connecting (" + stateName + ")"
 				}
 				r.mu.Unlock()
 			}
@@ -498,12 +544,10 @@ func (r *Runner) readManagementLoop(conn net.Conn, connectedCh chan<- string) {
 	errLine := r.stats.LastError
 	state := r.stats.State
 	r.mu.Unlock()
-	if !notified {
-		if errLine == "" {
-			errLine = fmt.Sprintf("OpenVPN disconnected during handshake (state: %s)", state)
-		}
-		signalOnce(errLine)
+	if errLine == "" {
+		errLine = fmt.Sprintf("OpenVPN disconnected during handshake (state: %s)", state)
 	}
+	signalOnce(errLine)
 }
 
 // FilterNonOverlappingBypassCIDRs parses IPv4 bypass prefixes while skipping any CIDR

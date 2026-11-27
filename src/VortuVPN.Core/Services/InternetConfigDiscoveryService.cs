@@ -85,11 +85,6 @@ public static partial class InternetConfigDiscoveryService
             await sem.WaitAsync(ct).ConfigureAwait(false);
             try
             {
-                if (profile.LastLatencyMs is > 0 && profile.IsOpenVpn)
-                {
-                    return (Keep: true, Profile: profile);
-                }
-
                 if (!profile.IsOpenVpn && coreReachable && ipc is not null)
                 {
                     var hs = await ipc.ProbeHandshakeAsync(profile, ct).ConfigureAwait(false);
@@ -98,14 +93,26 @@ public static partial class InternetConfigDiscoveryService
                     return (Keep: true, Profile: profile);
                 }
 
-                bool isTcpOvpn = profile.OvpnConfig.Contains("proto tcp", StringComparison.OrdinalIgnoreCase);
-                if (profile.IsOpenVpn && isTcpOvpn)
+                if (profile.IsOpenVpn)
                 {
-                    double? rtt = await VpnGateDirectoryService.ProbeTcpEndpointAsync(profile.Endpoint, 1200, ct).ConfigureAwait(false);
-                    if (!rtt.HasValue) return (Keep: false, Profile: profile);
-                    profile.LastLatencyMs = rtt.Value;
+                    bool isTcpOvpn = profile.OvpnConfig.Contains("proto tcp", StringComparison.OrdinalIgnoreCase);
+                    if (isTcpOvpn)
+                    {
+                        double? rtt = await VpnGateDirectoryService.ProbeTcpEndpointAsync(profile.Endpoint, 1500, ct).ConfigureAwait(false);
+                        if (!rtt.HasValue) return (Keep: false, Profile: profile);
+                        profile.LastLatencyMs = rtt.Value;
+                        return (Keep: true, Profile: profile);
+                    }
+                    else
+                    {
+                        double? rtt = await TunnelManager.MeasureEndpointLatencyAsync(profile.Endpoint, preferTcpPort: false, ct).ConfigureAwait(false);
+                        if (!rtt.HasValue) return (Keep: false, Profile: profile);
+                        profile.LastLatencyMs = rtt.Value;
+                        return (Keep: true, Profile: profile);
+                    }
                 }
-                return (Keep: true, Profile: profile);
+
+                return (Keep: false, Profile: profile);
             }
             catch
             {
