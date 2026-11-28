@@ -742,8 +742,9 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
             const srvId = state.selectedServer.slice("desktop_srv:".length);
             const connRes = await connectCoreServer(srvId);
             if (!connRes.ok) {
+              await fetchCoreServers(false);
               const errMsg = (connRes.data && connRes.data.error) || connRes.error || "Failed to connect Desktop VPN server.";
-              sendResponse({ success: false, error: errMsg });
+              sendResponse({ success: false, error: errMsg, desktopServers: cachedDesktopServers });
               return;
             }
           }

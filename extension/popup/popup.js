@@ -44,6 +44,8 @@ document.addEventListener("DOMContentLoaded", async () => {
   let cachedExtCountries = [];
   let lastDropdownSignature = "";
   let localErrorOverride = "";
+  let latestStateSnapshot = null;
+  let autoRepairedThisOpen = false;
 
   function sendMsg(payload, onSuccess, onError) {
     chrome.runtime.sendMessage(payload, (resp) => {
@@ -187,6 +189,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
 
   function syncUI(state, coreStatus, desktopServers, extCountries) {
+    latestStateSnapshot = state;
     if (Array.isArray(desktopServers)) cachedDesktopServers = desktopServers;
     if (Array.isArray(extCountries)) cachedExtCountries = extCountries;
     cachedBypassDomains = Array.isArray(state.bypassDomains) ? state.bypassDomains : [];
@@ -387,6 +390,21 @@ document.addEventListener("DOMContentLoaded", async () => {
 
     txtPublicIP.textContent = "Direct / Offline";
     if (imgFlag) imgFlag.src = "../flags/globe.png";
+
+    if (!autoRepairedThisOpen && latestStateSnapshot &&
+        latestStateSnapshot.mode === "extension" &&
+        latestStateSnapshot.connected &&
+        !latestStateSnapshot.extBusy &&
+        latestStateSnapshot.selectedExtCountry !== "custom") {
+      autoRepairedThisOpen = true;
+      sendMsg({ type: "SWITCH_EXT_NODE" }, () => {
+        sendMsg({ type: "GET_STATE" }, (sResp) => {
+          syncUI(sResp.state, sResp.coreStatus, sResp.desktopServers, sResp.extCountries);
+          fetchPublicIP();
+          measurePing();
+        });
+      });
+    }
   }
 
   async function measurePing() {

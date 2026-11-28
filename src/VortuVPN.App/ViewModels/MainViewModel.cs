@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
 using VortuVPN.Core.Models;
 using VortuVPN.Core.Native;
@@ -476,7 +477,91 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     public string DiscoveryQuery { get => _discoveryQuery; set => SetProperty(ref _discoveryQuery, value); }
     public string DiscoveryStatusText { get => _discoveryStatusText; set => SetProperty(ref _discoveryStatusText, value); }
 
+    private readonly ConcurrentDictionary<string, DateTime> _deadEndpointCooldown = new(StringComparer.OrdinalIgnoreCase);
+    private int _replenishInFlight;
     private int _connectFailoverHops;
+
+    private void MarkEndpointDead(string? endpoint)
+    {
+        if (string.IsNullOrWhiteSpace(endpoint)) return;
+        _deadEndpointCooldown[endpoint.Trim()] = DateTime.UtcNow.AddMinutes(20);
+    }
+
+    private bool IsEndpointCoolingDown(string? endpoint)
+    {
+        if (string.IsNullOrWhiteSpace(endpoint)) return false;
+        string key = endpoint.Trim();
+        if (!_deadEndpointCooldown.TryGetValue(key, out var until)) return false;
+        if (DateTime.UtcNow > until)
+        {
+            _deadEndpointCooldown.TryRemove(key, out _);
+            return false;
+        }
+        return true;
+    }
+
+    private static bool IsRelayFailureFatal(string msg) =>
+        msg.Contains("unreachable", StringComparison.OrdinalIgnoreCase) ||
+        msg.Contains("timed out", StringComparison.OrdinalIgnoreCase) ||
+        msg.Contains("AUTH_FAILED", StringComparison.OrdinalIgnoreCase) ||
+        msg.Contains("Authentication failed", StringComparison.OrdinalIgnoreCase) ||
+        msg.Contains("dropped internet traffic", StringComparison.OrdinalIgnoreCase) ||
+        msg.Contains("data-plane", StringComparison.OrdinalIgnoreCase) ||
+        msg.Contains("terminated early", StringComparison.OrdinalIgnoreCase) ||
+        msg.Contains("OpenVPN exiting", StringComparison.OrdinalIgnoreCase);
+
+    private bool HandleConnectFailure(VpnProfile? attemptedProfile, string errMsg, bool allowAutoFailover)
+    {
+        _lastErrorText = errMsg;
+
+        if (attemptedProfile is not null && IsPublicAutoRelay(attemptedProfile) && IsRelayFailureFatal(errMsg))
+        {
+            MarkEndpointDead(attemptedProfile.Endpoint);
+            Profiles.Remove(attemptedProfile);
+            _store.SaveAll(Profiles);
+            var nextCandidate = Profiles.FirstOrDefault(p => p.LastLatencyMs.HasValue) ?? Profiles.FirstOrDefault();
+            SelectedProfile = nextCandidate;
+            AppendLog($"[health] Removed dead/broken relay '{attemptedProfile.Name}' ({attemptedProfile.Endpoint}).");
+
+            int verifiedLeft = Profiles.Count(p => p.LastLatencyMs.HasValue);
+            if (verifiedLeft < 6)
+            {
+                _ = ReplenishLiveRelaysAsync(10, _cts.Token);
+            }
+
+            if (allowAutoFailover && AutoReconnectEnabled && nextCandidate is not null && _connectFailoverHops < 2)
+            {
+                _connectFailoverHops++;
+                AppendLog($"[failover] Auto-failover attempt #{_connectFailoverHops} switching to '{nextCandidate.Name}'...");
+                _ = Task.Run(async () =>
+                {
+                    await Task.Delay(600).ConfigureAwait(false);
+                    if (!IsConnected && !IsConnecting && !_disposed)
+                    {
+                        var disp = System.Windows.Application.Current?.Dispatcher;
+                        if (disp is not null)
+                        {
+                            await disp.InvokeAsync(() =>
+                            {
+                                if (ConnectToggleCommand.CanExecute(null))
+                                {
+                                    ConnectToggleCommand.Execute(null);
+                                }
+                            });
+                        }
+                    }
+                });
+                return true;
+            }
+        }
+
+        _connectFailoverHops = 0;
+        TunnelState = "Error";
+        WarpBadge = "Direct ISP";
+        OnPropertyChanged(nameof(HeroSubText));
+        AppendLog($"[error] {_lastErrorText}");
+        return false;
+    }
 
     public Task ToggleConnectAsync() => ToggleConnectCoreAsync();
 
@@ -555,53 +640,13 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         catch (Exception ex)
         {
             if (_connectAttemptCts?.IsCancellationRequested == true || _disposed) return;
-            _lastErrorText = ex is OperationCanceledException
+            string msg = ex is OperationCanceledException
                 ? "Connection timed out waiting for tunnel core response."
                 : ex.Message;
-
-            if (attemptedProfile is not null && IsPublicAutoRelay(attemptedProfile) &&
-                (_lastErrorText.Contains("unreachable", StringComparison.OrdinalIgnoreCase) ||
-                 _lastErrorText.Contains("timed out", StringComparison.OrdinalIgnoreCase) ||
-                 _lastErrorText.Contains("AUTH_FAILED", StringComparison.OrdinalIgnoreCase) ||
-                 _lastErrorText.Contains("Authentication failed", StringComparison.OrdinalIgnoreCase)))
+            if (HandleConnectFailure(attemptedProfile, msg, allowAutoFailover: true))
             {
-                Profiles.Remove(attemptedProfile);
-                _store.SaveAll(Profiles);
-                var nextCandidate = Profiles.FirstOrDefault(p => p.LastLatencyMs.HasValue) ?? Profiles.FirstOrDefault();
-                SelectedProfile = nextCandidate;
-                AppendLog($"[health] Removed dead/rejected public relay '{attemptedProfile.Name}' ({attemptedProfile.Endpoint}).");
-
-                if (AutoReconnectEnabled && nextCandidate is not null && _connectFailoverHops < 2)
-                {
-                    _connectFailoverHops++;
-                    AppendLog($"[failover] Auto-failover attempt #{_connectFailoverHops} switching to '{nextCandidate.Name}'...");
-                    _ = Task.Run(async () =>
-                    {
-                        await Task.Delay(600).ConfigureAwait(false);
-                        if (!IsConnected && !IsConnecting && !_disposed)
-                        {
-                            var disp = System.Windows.Application.Current?.Dispatcher;
-                            if (disp is not null)
-                            {
-                                await disp.InvokeAsync(() =>
-                                {
-                                    if (ConnectToggleCommand.CanExecute(null))
-                                    {
-                                        ConnectToggleCommand.Execute(null);
-                                    }
-                                });
-                            }
-                        }
-                    });
-                    return;
-                }
+                return;
             }
-
-            _connectFailoverHops = 0;
-            TunnelState = "Error";
-            WarpBadge = "Direct ISP";
-            OnPropertyChanged(nameof(HeroSubText));
-            AppendLog($"[error] {_lastErrorText}");
         }
         finally
         {
@@ -880,6 +925,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         int added = 0;
         foreach (var p in incoming.Reverse())
         {
+            if (IsEndpointCoolingDown(p.Endpoint)) continue;
             string key = $"{p.IsOpenVpn}|{p.Endpoint}";
             if (!seen.Add(key))
             {
@@ -905,11 +951,12 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             }
         }
 
-        if (!IsConnected && !IsConnecting)
+        if (!IsConnected && !IsConnecting && (SelectedProfile is null || !Profiles.Contains(SelectedProfile) || !SelectedProfile.LastLatencyMs.HasValue))
         {
-            SelectedProfile = Profiles.FirstOrDefault();
+            SelectedProfile = Profiles.FirstOrDefault(p => p.LastLatencyMs.HasValue) ?? Profiles.FirstOrDefault();
         }
         _store.SaveAll(Profiles);
+        _ = SyncCatalogToCoreAsync();
         RaceNodesCommand.RaiseCanExecuteChanged();
         return added;
     }
@@ -952,6 +999,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             .ToList();
         foreach (var dead in toRemove)
         {
+            MarkEndpointDead(dead.Endpoint);
             Profiles.Remove(dead);
         }
         if (SelectedProfile is not null && !Profiles.Contains(SelectedProfile))
@@ -966,19 +1014,27 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         try
         {
             await Task.Delay(500, ct).ConfigureAwait(false);
-            if (_disposed || IsConnected || IsConnecting || IsBusy || Profiles.Count == 0) return;
+            if (_disposed || IsConnected || IsConnecting || IsBusy) return;
+
+            if (Profiles.Count == 0)
+            {
+                await ReplenishLiveRelaysAsync(10, ct).ConfigureAwait(false);
+                return;
+            }
 
             var snapshot = Profiles.ToList();
             var best = await _tunnel.RaceFastestProfileAsync(snapshot, ct).ConfigureAwait(false);
             if (_disposed || ct.IsCancellationRequested) return;
 
+            int pruned = 0;
+            int verifiedCount = 0;
             var disp = System.Windows.Application.Current?.Dispatcher;
             if (disp is null) return;
             await disp.InvokeAsync(() =>
             {
                 if (_disposed) return;
                 bool activeAttempt = IsConnected || IsConnecting;
-                int pruned = PruneDeadPublicRelays(activeAttempt ? SelectedProfile : null);
+                pruned = PruneDeadPublicRelays(activeAttempt ? SelectedProfile : null);
                 var sorted = Profiles.OrderBy(x => x.LastLatencyMs ?? double.MaxValue).ToList();
                 for (int targetIdx = 0; targetIdx < sorted.Count; targetIdx++)
                 {
@@ -1001,15 +1057,70 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                 }
                 _store.SaveAll(Profiles);
                 _ = SyncCatalogToCoreAsync();
+                verifiedCount = Profiles.Count(p => p.LastLatencyMs.HasValue);
                 if (pruned > 0)
                 {
-                    AppendLog($"[health] Auto-pruned {pruned} offline/unreachable public relay(s); {Profiles.Count} verified node(s) ready.");
+                    AppendLog($"[health] Auto-pruned {pruned} offline/unreachable public relay(s); {verifiedCount} verified node(s) ready.");
+                }
+            });
+
+            if (pruned > 0 || verifiedCount < 6)
+            {
+                await ReplenishLiveRelaysAsync(10, ct).ConfigureAwait(false);
+            }
+        }
+        catch
+        {
+            // Non-fatal background check
+        }
+    }
+
+    private async Task ReplenishLiveRelaysAsync(int targetMinVerified = 10, CancellationToken ct = default)
+    {
+        if (_disposed || ct.IsCancellationRequested) return;
+        if (Interlocked.CompareExchange(ref _replenishInFlight, 1, 0) != 0) return;
+
+        try
+        {
+            var freshRelays = await VpnGateDirectoryService.FetchTopMultiCountryAsync(18, ct: ct).ConfigureAwait(false);
+            var filtered = freshRelays.Where(r => !IsEndpointCoolingDown(r.Endpoint)).ToList();
+
+            if (filtered.Count == 0 && await TunnelManager.IsPipeReachableAsync(ct).ConfigureAwait(false))
+            {
+                try
+                {
+                    var warp = await WarpProvisioner.ProvisionFleetAsync(_tunnel.Ipc, ct).ConfigureAwait(false);
+                    filtered.AddRange(warp.Where(w => w.LastLatencyMs.HasValue));
+                }
+                catch
+                {
+                    // Ignore WARP replenish errors when directory returns nothing
+                }
+            }
+
+            if (filtered.Count == 0 || _disposed || ct.IsCancellationRequested) return;
+
+            var disp = System.Windows.Application.Current?.Dispatcher;
+            if (disp is null) return;
+            await disp.InvokeAsync(() =>
+            {
+                if (_disposed) return;
+                int needed = Math.Max(1, targetMinVerified - Profiles.Count(p => p.LastLatencyMs.HasValue));
+                var batch = filtered.Take(Math.Max(needed, 6)).ToList();
+                int added = UpsertDiscoveredProfiles(batch);
+                if (added > 0)
+                {
+                    AppendLog($"[health] Auto-replenished {added} verified live relay(s) ({Profiles.Count} total active nodes).");
                 }
             });
         }
         catch
         {
-            // Non-fatal background check
+            // Non-fatal background replenish
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _replenishInFlight, 0);
         }
     }
 
@@ -1122,6 +1233,10 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             }
             _store.SaveAll(Profiles);
             _ = SyncCatalogToCoreAsync();
+            if (pruned > 0 || Profiles.Count(p => p.LastLatencyMs.HasValue) < 6)
+            {
+                _ = ReplenishLiveRelaysAsync(10, _cts.Token);
+            }
         }
         catch (Exception ex)
         {
@@ -1645,10 +1760,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         }
         catch (Exception ex)
         {
-            _lastErrorText = ex.Message;
-            TunnelState = "Error";
-            OnPropertyChanged(nameof(HeroSubText));
-            AppendLog($"[error] Extension switch failed: {ex.Message}");
+            HandleConnectFailure(target, ex.Message, allowAutoFailover: false);
         }
         finally
         {

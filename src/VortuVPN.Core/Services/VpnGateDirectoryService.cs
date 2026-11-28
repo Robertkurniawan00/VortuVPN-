@@ -43,7 +43,6 @@ public static class VpnGateDirectoryService
 
             string ip = cols[1].Trim();
             long.TryParse(cols[2].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long score);
-            int.TryParse(cols[3].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int ping);
             double.TryParse(cols[4].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double speedBps);
             string countryLong = cols[5].Trim();
             string countryShort = cols[6].Trim().ToLowerInvariant();

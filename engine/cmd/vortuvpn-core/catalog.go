@@ -28,7 +28,6 @@ func (e *Engine) SetCatalog(entries []ipc.CatalogEntry) {
 	copied := make([]ipc.CatalogEntry, len(entries))
 	copy(copied, entries)
 	e.catalog = copied
-	e.catalogSynced = true
 }
 
 // GetCatalogSummaries returns non-secret server summaries for the browser extension.
@@ -87,6 +86,55 @@ func (e *Engine) FindCatalogEntry(serverID, countryCode string) (ipc.CatalogEntr
 	return ipc.CatalogEntry{}, false
 }
 
+var (
+	deadCatalogMu sync.Mutex
+	deadCatalog   = make(map[string]time.Time)
+)
+
+func markCatalogEndpointDead(ep string) {
+	if ep == "" {
+		return
+	}
+	deadCatalogMu.Lock()
+	deadCatalog[strings.ToLower(ep)] = time.Now().Add(20 * time.Minute)
+	deadCatalogMu.Unlock()
+}
+
+func isCatalogEndpointDead(ep string) bool {
+	if ep == "" {
+		return false
+	}
+	deadCatalogMu.Lock()
+	defer deadCatalogMu.Unlock()
+	k := strings.ToLower(ep)
+	exp, ok := deadCatalog[k]
+	if !ok {
+		return false
+	}
+	if time.Now().After(exp) {
+		delete(deadCatalog, k)
+		return false
+	}
+	return true
+}
+
+// RemoveAndBlacklistCatalogEntry removes a failed relay from e.catalog and records its endpoint as temporarily dead.
+func (e *Engine) RemoveAndBlacklistCatalogEntry(serverID, endpoint string) int {
+	markCatalogEndpointDead(endpoint)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	kept := make([]ipc.CatalogEntry, 0, len(e.catalog))
+	for _, entry := range e.catalog {
+		if (serverID != "" && strings.EqualFold(entry.ID, serverID)) ||
+			(endpoint != "" && strings.EqualFold(entry.Endpoint, endpoint)) {
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	e.catalog = kept
+	return len(e.catalog)
+}
+
 // MergeLiveRelays adds or updates VPNGate live relays inside e.catalog without wiping custom/WARP profiles.
 func (e *Engine) MergeLiveRelays(relays []ipc.CatalogEntry) {
 	e.mu.Lock()
@@ -103,6 +151,9 @@ func (e *Engine) MergeLiveRelays(relays []ipc.CatalogEntry) {
 	}
 
 	for _, r := range relays {
+		if isCatalogEndpointDead(r.Endpoint) {
+			continue
+		}
 		key := strings.ToLower(r.Protocol + "|" + r.Endpoint)
 		if seenEP[key] {
 			continue
@@ -180,8 +231,13 @@ func fetchLiveVpnGateRelays(maxNodes int) ([]ipc.CatalogEntry, error) {
 		}
 		ovpnText := string(ovpnRaw)
 		ep, isTCP := parseOvpnEndpointAndProto(ovpnText)
-		if ep == "" {
+		if ep == "" || isCatalogEndpointDead(ep) {
 			continue
+		}
+		if host, _, splitErr := net.SplitHostPort(ep); splitErr == nil {
+			if parsedIP := net.ParseIP(host); parsedIP != nil && (parsedIP.IsLoopback() || parsedIP.IsPrivate() || parsedIP.IsUnspecified() || parsedIP.IsLinkLocalUnicast()) {
+				continue
+			}
 		}
 		if countryShort == "uk" {
 			countryShort = "gb"

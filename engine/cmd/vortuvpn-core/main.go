@@ -67,7 +67,6 @@ type Engine struct {
 	dnsProxy   *shield.DnsProxy
 
 	catalog            []ipc.CatalogEntry
-	catalogSynced      bool
 	requestedProfileID string
 	lastPipePollAt     time.Time
 	connectCancel      context.CancelFunc
@@ -446,7 +445,6 @@ func (e *Engine) connectOpenVpn(ctx context.Context, cfg ipc.ConnectConfig) (ipc
 	tunLuid := runner.TunLUID()
 
 	e.mu.Lock()
-	defer e.mu.Unlock()
 
 	e.ovpnRunner = runner
 	e.state = "Connected"
@@ -473,7 +471,63 @@ func (e *Engine) connectOpenVpn(ctx context.Context, cfg ipc.ConnectConfig) (ipc
 		}
 	}
 
-	return e.statusLocked(), nil
+	st := e.statusLocked()
+	e.mu.Unlock()
+
+	// Verify real data-plane internet egress over the OpenVPN tunnel so zombie relays
+	// (TLS connected, 0 outbound internet) are rejected and auto-replaced immediately.
+	if err := verifyTunnelDataPlane(ctx, 4*time.Second); err != nil {
+		e.mu.Lock()
+		e.disconnectLocked()
+		e.state = "Error"
+		e.lastError = err.Error()
+		errSt := e.statusLocked()
+		e.mu.Unlock()
+		return errSt, err
+	}
+
+	return st, nil
+}
+
+func verifyTunnelDataPlane(ctx context.Context, timeout time.Duration) error {
+	select {
+	case <-ctx.Done():
+		return fmt.Errorf("connection cancelled")
+	case <-time.After(250 * time.Millisecond):
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	targets := []string{"1.1.1.1:443", "8.8.8.8:443"}
+	resCh := make(chan error, len(targets))
+	dialer := net.Dialer{Timeout: timeout}
+	for _, t := range targets {
+		go func(addr string) {
+			c, err := dialer.DialContext(probeCtx, "tcp", addr)
+			if err == nil {
+				_ = c.Close()
+			}
+			resCh <- err
+		}(t)
+	}
+
+	var lastErr error
+	for i := 0; i < len(targets); i++ {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("connection cancelled")
+		case err := <-resCh:
+			if err == nil {
+				return nil
+			}
+			lastErr = err
+		}
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("timeout")
+	}
+	return fmt.Errorf("OpenVPN relay dropped internet traffic (data-plane check failed: %v)", lastErr)
 }
 
 func (e *Engine) Disconnect() ipc.TunnelStatus {
@@ -951,6 +1005,16 @@ func startExtensionBridge(engine *Engine) *http.Server {
 		st, err := engine.Connect(entry.Config)
 		w.Header().Set("Content-Type", "application/json")
 		if err != nil {
+			if !strings.Contains(err.Error(), "cancelled") {
+				remaining := engine.RemoveAndBlacklistCatalogEntry(entry.ID, entry.Endpoint)
+				if remaining < 4 {
+					go func() {
+						if relays, rErr := fetchLiveVpnGateRelays(20); rErr == nil && len(relays) > 0 {
+							engine.MergeLiveRelays(relays)
+						}
+					}()
+				}
+			}
 			w.WriteHeader(http.StatusBadGateway)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"ok":     false,
