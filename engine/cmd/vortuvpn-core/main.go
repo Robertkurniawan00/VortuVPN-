@@ -65,6 +65,11 @@ type Engine struct {
 	shield     *shield.Blocklist
 	dnsProxy   *shield.DnsProxy
 
+	catalog            []ipc.CatalogEntry
+	catalogSynced      bool
+	requestedProfileID string
+	lastPipePollAt     time.Time
+
 	prevSampleAt time.Time
 	prevRxBytes  uint64
 	prevTxBytes  uint64
@@ -138,6 +143,7 @@ func (e *Engine) Connect(cfg ipc.ConnectConfig) (ipc.TunnelStatus, error) {
 	defer e.opMu.Unlock()
 
 	e.mu.Lock()
+	e.requestedProfileID = ""
 	if e.wgDev != nil || e.ovpnRunner != nil {
 		e.disconnectLocked()
 	}
@@ -643,6 +649,7 @@ func (e *Engine) statusLocked() ipc.TunnelStatus {
 		RunningAsService:    e.runningAsService,
 		IsElevated:          e.isElevated,
 		ExternalDisconnect:  e.externalDisconnect,
+		RequestedProfileID:  e.requestedProfileID,
 		BypassDomains:       append([]string(nil), e.bypassDomains...),
 		LastError:           e.lastError,
 	}
@@ -839,12 +846,111 @@ func startExtensionBridge(engine *Engine) *http.Server {
 		_ = json.NewEncoder(w).Encode(shield.Stats{})
 	}))
 
+	mux.HandleFunc("/api/servers", wrap(func(w http.ResponseWriter, r *http.Request) {
+		refresh := r.URL.Query().Get("refresh") == "1"
+		servers := engine.GetCatalogSummaries()
+		if refresh || len(servers) == 0 {
+			if relays, err := fetchLiveVpnGateRelays(20); err == nil && len(relays) > 0 {
+				engine.MergeLiveRelays(relays)
+				servers = engine.GetCatalogSummaries()
+			}
+		}
+		st := engine.Status()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"servers":             servers,
+			"can_connect_direct":  st.IsElevated || st.RunningAsService,
+			"state":               st.State,
+			"active_profile_name": st.ProfileName,
+			"active_endpoint":     st.Endpoint,
+		})
+	}))
+
+	mux.HandleFunc("/api/connect", wrap(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		origin := r.Header.Get("Origin")
+		if origin == "" && r.Header.Get("X-VortuVPN-Extension") != "1" {
+			http.Error(w, "missing extension header", http.StatusForbidden)
+			return
+		}
+		var body struct {
+			ServerID string `json:"server_id"`
+			Country  string `json:"country"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 16384)).Decode(&body); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		entry, ok := engine.FindCatalogEntry(body.ServerID, body.Country)
+		if !ok && (body.ServerID == "" || strings.HasPrefix(body.ServerID, "vpngate_")) {
+			if relays, err := fetchLiveVpnGateRelays(20); err == nil && len(relays) > 0 {
+				engine.MergeLiveRelays(relays)
+				entry, ok = engine.FindCatalogEntry(body.ServerID, body.Country)
+			}
+		}
+		if !ok {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":    false,
+				"error": "Selected server not found in catalog. Click refresh or open VortuVPN.exe.",
+			})
+			return
+		}
+
+		engine.mu.Lock()
+		canDirect := engine.isElevated || engine.runningAsService
+		desktopPolling := time.Since(engine.lastPipePollAt) <= 4*time.Second
+		if !canDirect {
+			if desktopPolling {
+				engine.requestedProfileID = entry.ID
+				st := engine.statusLocked()
+				engine.mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ok":                      true,
+					"pending_desktop_connect": true,
+					"status":                  st,
+				})
+				return
+			}
+			engine.mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":    false,
+				"error": "Core needs Admin/Service to switch VPN directly. Open VortuVPN.exe or install Service.",
+			})
+			return
+		}
+		engine.mu.Unlock()
+
+		st, err := engine.Connect(entry.Config)
+		w.Header().Set("Content-Type", "application/json")
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":     false,
+				"error":  err.Error(),
+				"status": st,
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":     true,
+			"status": st,
+		})
+	}))
+
 	srv := &http.Server{
 		Addr:              "127.0.0.1:10809",
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      10 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      35 * time.Second,
 		IdleTimeout:       30 * time.Second,
 	}
 	go func() {
@@ -996,7 +1102,7 @@ func main() {
 func servePipeConn(c net.Conn, engine *Engine, triggerShutdown func()) {
 	defer c.Close()
 	scanner := bufio.NewScanner(c)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 
 	for scanner.Scan() {
 		var req ipc.Request
@@ -1007,7 +1113,11 @@ func servePipeConn(c net.Conn, engine *Engine, triggerShutdown func()) {
 
 		switch req.Method {
 		case "status":
-			writeResp(c, ipc.Response{ID: req.ID, OK: true, Data: engine.Status()})
+			engine.mu.Lock()
+			engine.lastPipePollAt = time.Now()
+			st := engine.statusLocked()
+			engine.mu.Unlock()
+			writeResp(c, ipc.Response{ID: req.ID, OK: true, Data: st})
 
 		case "genkey":
 			kp, err := wg.GenerateKeyPair()
@@ -1120,6 +1230,22 @@ func servePipeConn(c net.Conn, engine *Engine, triggerShutdown func()) {
 				OK:   true,
 				Data: map[string]any{"candidates": cands},
 			})
+
+		case "sync_catalog":
+			rawEntries, _ := json.Marshal(req.Params["entries"])
+			var entries []ipc.CatalogEntry
+			if err := json.Unmarshal(rawEntries, &entries); err != nil {
+				writeResp(c, ipc.Response{ID: req.ID, OK: false, Error: err.Error()})
+				continue
+			}
+			engine.SetCatalog(entries)
+			writeResp(c, ipc.Response{ID: req.ID, OK: true, Data: len(entries)})
+
+		case "clear_requested_profile":
+			engine.mu.Lock()
+			engine.requestedProfileID = ""
+			engine.mu.Unlock()
+			writeResp(c, ipc.Response{ID: req.ID, OK: true, Data: true})
 
 		case "shutdown":
 			engine.Disconnect()

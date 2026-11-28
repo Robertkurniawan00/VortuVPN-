@@ -72,6 +72,7 @@ type TunnelStatus struct {
 	RunningAsService    bool     `json:"running_as_service"`
 	IsElevated          bool     `json:"is_elevated"`
 	ExternalDisconnect  bool     `json:"external_disconnect,omitempty"`
+	RequestedProfileID  string   `json:"requested_profile_id,omitempty"`
 	ProxyPort           int      `json:"proxy_port"`
 	ProxyActiveConns    int64    `json:"proxy_active_conns"`
 	ProxyRxBytes        uint64   `json:"proxy_rx_bytes"`
@@ -93,4 +94,21 @@ type ProbeResult struct {
 	LatencyMs  float64 `json:"latency_ms"`
 	Reachable  bool    `json:"reachable"`
 	Error      string  `json:"error,omitempty"`
+}
+
+// ServerSummary exposes non-secret VPN server metadata to the browser extension bridge.
+type ServerSummary struct {
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	Protocol    string   `json:"protocol"`
+	Region      string   `json:"region"`
+	CountryCode string   `json:"country_code"`
+	Endpoint    string   `json:"endpoint"`
+	LatencyMs   *float64 `json:"latency_ms,omitempty"`
+}
+
+// CatalogEntry holds a server's public metadata alongside its full ConnectConfig in memory.
+type CatalogEntry struct {
+	ServerSummary
+	Config ConnectConfig `json:"config"`
 }

@@ -1,10 +1,18 @@
 // VortuVPN Extension - Background Service Worker (Manifest V3)
+// Supports 2 modes:
+//   1. "desktop"   - Full L3 VPN / Local Proxy Bridge (:10808 / :10809) + Country Server Switching
+//   2. "extension" - Standalone Browser Proxy (Country SOCKS5/HTTPS Relays + Custom Proxy) without Desktop App
 
 const BRIDGE_URL = "http://127.0.0.1:10809";
 
 const DEFAULT_STATE = {
+  mode: "desktop",
   connected: false,
   selectedServer: "desktop_socks5",
+  selectedExtCountry: "auto",
+  activeExtProxy: null,
+  extBusy: false,
+  extStatusText: "",
   webrtcShield: true,
   trackerShield: true,
   bypassLan: true,
@@ -17,6 +25,30 @@ const DEFAULT_STATE = {
   }
 };
 
+const EXT_COUNTRIES = [
+  { code: "auto", name: "Auto Fastest (Global)" },
+  { code: "sg", name: "Singapore" },
+  { code: "jp", name: "Japan" },
+  { code: "kr", name: "South Korea" },
+  { code: "us", name: "United States" },
+  { code: "gb", name: "United Kingdom" },
+  { code: "de", name: "Germany" },
+  { code: "nl", name: "Netherlands" },
+  { code: "fr", name: "France" },
+  { code: "ca", name: "Canada" },
+  { code: "au", name: "Australia" },
+  { code: "hk", name: "Hong Kong" },
+  { code: "tw", name: "Taiwan" },
+  { code: "in", name: "India" },
+  { code: "th", name: "Thailand" },
+  { code: "vn", name: "Vietnam" },
+  { code: "my", name: "Malaysia" },
+  { code: "ru", name: "Russia" },
+  { code: "id", name: "Indonesia" },
+  { code: "ch", name: "Switzerland" },
+  { code: "se", name: "Sweden" }
+];
+
 const STREAMING_DOMAINS = [
   "netflix.com", "nflxvideo.net", "nflximg.net", "nflxext.com", "nflxso.net",
   "disneyplus.com", "bamgrid.com", "primevideo.com", "hotstar.com",
@@ -26,26 +58,38 @@ const STREAMING_DOMAINS = [
 const PRESET_SERVERS = {
   desktop_socks5: {
     id: "desktop_socks5",
-    name: "VortuVPN Core SOCKS5 (127.0.0.1:10808)",
+    name: "Shield Proxy Only · SOCKS5 (:10808)",
     scheme: "socks5",
     host: "127.0.0.1",
     port: 10808
   },
   desktop_http: {
     id: "desktop_http",
-    name: "VortuVPN Core HTTP/CONNECT (127.0.0.1:10808)",
+    name: "Shield Proxy Only · HTTP (:10808)",
     scheme: "http",
-    host: "127.0.0.1",
-    port: 10808
-  },
-  custom: {
-    id: "custom",
-    name: "Custom SOCKS5 / HTTP Proxy",
-    scheme: "socks5",
     host: "127.0.0.1",
     port: 10808
   }
 };
+
+// Session caches (service worker memory)
+let extConnectSeq = 0;
+const deadProxyCache = new Map(); // "ip:port" -> expiresAtMs
+let cachedDesktopServers = [];
+
+function markProxyDead(host, port) {
+  deadProxyCache.set(`${host}:${port}`, Date.now() + 10 * 60 * 1000);
+}
+
+function isProxyRecentlyDead(host, port) {
+  const exp = deadProxyCache.get(`${host}:${port}`);
+  if (!exp) return false;
+  if (Date.now() > exp) {
+    deadProxyCache.delete(`${host}:${port}`);
+    return false;
+  }
+  return true;
+}
 
 async function getState() {
   return await chrome.storage.local.get(DEFAULT_STATE);
@@ -55,21 +99,61 @@ async function saveState(patch) {
   await chrome.storage.local.set(patch);
 }
 
-async function fetchCoreStatus() {
+async function fetchJsonWithTimeout(url, opts = {}, timeoutMs = 4500) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 1200);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(`${BRIDGE_URL}/api/status`, {
-      cache: "no-store",
-      signal: controller.signal
-    });
-    if (!res.ok) return null;
-    return await res.json();
-  } catch {
-    return null;
+    const res = await fetch(url, { cache: "no-store", ...opts, signal: controller.signal });
+    if (!res.ok) return { ok: false, status: res.status, data: null };
+    const data = await res.json();
+    return { ok: true, status: res.status, data };
+  } catch (err) {
+    return { ok: false, status: 0, error: err && err.message ? err.message : "Network error", data: null };
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function fetchCoreStatus() {
+  const r = await fetchJsonWithTimeout(`${BRIDGE_URL}/api/status`, {}, 1200);
+  return r.ok ? r.data : null;
+}
+
+async function fetchCoreServers(refresh = false) {
+  const url = refresh ? `${BRIDGE_URL}/api/servers?refresh=1` : `${BRIDGE_URL}/api/servers`;
+  const timeout = refresh ? 20000 : 8000;
+  const r = await fetchJsonWithTimeout(url, {}, timeout);
+  if (r.ok && r.data && Array.isArray(r.data.servers)) {
+    cachedDesktopServers = r.data.servers;
+    return r.data;
+  }
+  return null;
+}
+
+async function connectCoreServer(serverId) {
+  return await fetchJsonWithTimeout(
+    `${BRIDGE_URL}/api/connect`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-VortuVPN-Extension": "1"
+      },
+      body: JSON.stringify({ server_id: serverId })
+    },
+    32000
+  );
+}
+
+async function disconnectCoreServer() {
+  return await fetchJsonWithTimeout(
+    `${BRIDGE_URL}/api/disconnect`,
+    {
+      method: "POST",
+      headers: { "X-VortuVPN-Extension": "1" }
+    },
+    5000
+  );
 }
 
 function normalizeCustomProxy(raw) {
@@ -147,6 +231,15 @@ function setProxyConfigAsync(value) {
   });
 }
 
+function getCombinedBypass(state, coreStatus) {
+  const coreBypassDomains = coreStatus && Array.isArray(coreStatus.bypass_domains) ? coreStatus.bypass_domains : [];
+  return Array.from(new Set([
+    ...(state.bypassDomains || []),
+    ...(state.streamBypass ? STREAMING_DOMAINS : []),
+    ...coreBypassDomains
+  ]));
+}
+
 async function applyProxySettings(state, coreStatus) {
   if (!state.connected) {
     await setProxyConfigAsync({ mode: "direct" });
@@ -155,37 +248,45 @@ async function applyProxySettings(state, coreStatus) {
     return true;
   }
 
-  const isDesktopPreset = state.selectedServer !== "custom";
-  if (isDesktopPreset && !coreStatus) {
-    // Prevent dead-socket browser hang when Desktop Core (vortuvpn-core.exe) is offline
-    await setProxyConfigAsync({ mode: "direct" });
-    chrome.action.setBadgeText({ text: "OFF" });
-    chrome.action.setBadgeBackgroundColor({ color: "#F59E0B" });
-    chrome.action.setTitle({ title: "VortuVPN Core Offline — Proxy Paused" });
-    return false;
-  }
-
-  let server = PRESET_SERVERS[state.selectedServer] || PRESET_SERVERS.desktop_socks5;
-  if (isDesktopPreset && coreStatus && coreStatus.proxy_port > 0) {
-    server = { ...server, port: coreStatus.proxy_port };
-  }
-  if (state.selectedServer === "custom" && state.customProxy) {
-    const clean = normalizeCustomProxy(state.customProxy);
+  let server;
+  if (state.mode === "extension") {
+    if (state.selectedExtCountry === "custom") {
+      const clean = normalizeCustomProxy(state.customProxy);
+      server = {
+        name: `Custom ${clean.host}:${clean.port}`,
+        scheme: clean.scheme,
+        host: clean.host,
+        port: clean.port
+      };
+    } else if (state.activeExtProxy && state.activeExtProxy.host && state.activeExtProxy.port) {
+      server = {
+        name: `${(state.activeExtProxy.country || "PROXY").toUpperCase()} (${state.activeExtProxy.host}:${state.activeExtProxy.port})`,
+        scheme: state.activeExtProxy.scheme || "socks5",
+        host: state.activeExtProxy.host,
+        port: state.activeExtProxy.port
+      };
+    } else {
+      await setProxyConfigAsync({ mode: "direct" });
+      chrome.action.setBadgeText({ text: "" });
+      return false;
+    }
+  } else {
+    // Desktop mode
+    if (!coreStatus) {
+      await setProxyConfigAsync({ mode: "direct" });
+      chrome.action.setBadgeText({ text: "OFF" });
+      chrome.action.setBadgeBackgroundColor({ color: "#F59E0B" });
+      chrome.action.setTitle({ title: "VortuVPN Core Offline — Proxy Paused" });
+      return false;
+    }
+    const basePreset = state.selectedServer === "desktop_http" ? PRESET_SERVERS.desktop_http : PRESET_SERVERS.desktop_socks5;
     server = {
-      name: `Custom ${clean.host}:${clean.port}`,
-      scheme: clean.scheme,
-      host: clean.host,
-      port: clean.port
+      ...basePreset,
+      port: coreStatus.proxy_port > 0 ? coreStatus.proxy_port : 10808
     };
   }
 
-  const coreBypassDomains = coreStatus && Array.isArray(coreStatus.bypass_domains) ? coreStatus.bypass_domains : [];
-  const combinedBypass = Array.from(new Set([
-    ...(state.bypassDomains || []),
-    ...(state.streamBypass ? STREAMING_DOMAINS : []),
-    ...coreBypassDomains
-  ]));
-
+  const combinedBypass = getCombinedBypass(state, state.mode === "desktop" ? coreStatus : null);
   const pacSource = buildPacScript(server, !!state.bypassLan, combinedBypass);
   const res = await setProxyConfigAsync({
     mode: "pac_script",
@@ -200,7 +301,7 @@ async function applyProxySettings(state, coreStatus) {
 
   chrome.action.setBadgeText({ text: "ON" });
   chrome.action.setBadgeBackgroundColor({ color: "#10b981" });
-  chrome.action.setTitle({ title: `VortuVPN Shield Active (${server.name})` });
+  chrome.action.setTitle({ title: `VortuVPN Active (${server.name})` });
   return true;
 }
 
@@ -251,7 +352,7 @@ async function applyPrivacySettings(state, pushShieldToCore = false) {
     }
   }
 
-  if (pushShieldToCore) {
+  if (pushShieldToCore && state.mode === "desktop") {
     await syncShieldToCore(state.trackerShield);
   }
 }
@@ -263,6 +364,215 @@ async function syncAllWithCore(state, pushShieldToCore = false) {
   return coreStatus;
 }
 
+// Fetch live public proxy candidates for Extension-Only mode
+async function fetchExtCountryCandidates(countryCode) {
+  const cc = String(countryCode || "auto").toLowerCase();
+  const rawList = [];
+
+  if (cc === "auto") {
+    const topCountries = ["SG", "JP", "US", "DE", "NL", "KR"];
+    const fetches = topCountries.map((c) =>
+      fetchJsonWithTimeout(`https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/countries/${c}/data.json`, {}, 4500)
+    );
+    const settled = await Promise.all(fetches);
+    for (let i = 0; i < settled.length; i++) {
+      const r = settled[i];
+      if (r.ok && Array.isArray(r.data)) {
+        const s5 = r.data.filter((x) => x.protocol === "socks5").slice(0, 4);
+        const httpsList = r.data.filter((x) => x.protocol === "https").slice(0, 2);
+        rawList.push(...s5, ...httpsList);
+      }
+    }
+  } else {
+    const upper = cc.toUpperCase();
+    const primary = await fetchJsonWithTimeout(
+      `https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/countries/${upper}/data.json`,
+      {},
+      5000
+    );
+    if (primary.ok && Array.isArray(primary.data)) {
+      rawList.push(...primary.data);
+    }
+    const geo = await fetchJsonWithTimeout(
+      `https://proxylist.geonode.com/api/proxy-list?country=${upper}&limit=30&page=1&sort_by=lastChecked&sort_type=desc&protocols=socks5%2Chttps%2Chttp`,
+      {},
+      4500
+    );
+    if (geo.ok && geo.data && Array.isArray(geo.data.data)) {
+      for (const item of geo.data.data) {
+        const proto = Array.isArray(item.protocols) && item.protocols.length > 0 ? item.protocols[0] : "socks5";
+        rawList.push({
+          protocol: proto,
+          ip: item.ip,
+          port: parseInt(item.port, 10),
+          geolocation: { country: upper, city: item.city || "" }
+        });
+      }
+    }
+  }
+
+  // Normalize, deduplicate, skip dead cache, prioritize socks5 > https > http
+  const seen = new Set();
+  const normalized = [];
+  for (const item of rawList) {
+    const ip = String(item.ip || "").trim();
+    const port = parseInt(item.port, 10);
+    const scheme = String(item.protocol || "").toLowerCase();
+    if (!ip || !Number.isInteger(port) || port < 1 || port > 65535) continue;
+    if (!["socks5", "https", "http"].includes(scheme)) continue;
+    if (isProxyRecentlyDead(ip, port)) continue;
+    const key = `${ip}:${port}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    normalized.push({
+      scheme,
+      host: ip,
+      port,
+      country: ((item.geolocation && item.geolocation.country) || cc).toLowerCase(),
+      city: (item.geolocation && item.geolocation.city) || ""
+    });
+  }
+
+  const tierScore = (s) => (s === "socks5" ? 0 : s === "https" ? 1 : 2);
+  normalized.sort((a, b) => tierScore(a.scheme) - tierScore(b.scheme));
+  return normalized;
+}
+
+// Probe active chrome.proxy configuration through real HTTPS traffic
+async function probeCurrentProxyEgress(timeoutMs = 2300) {
+  const t0 = Date.now();
+  const ctrl1 = new AbortController();
+  const timer1 = setTimeout(() => ctrl1.abort(), timeoutMs);
+  try {
+    const res = await fetch("https://1.1.1.1/cdn-cgi/trace", { cache: "no-store", signal: ctrl1.signal });
+    if (res.ok) {
+      const txt = await res.text();
+      const ipMatch = txt.match(/^ip=(.+)$/m);
+      const locMatch = txt.match(/^loc=(.+)$/m);
+      if (ipMatch) {
+        return {
+          ok: true,
+          ip: ipMatch[1].trim(),
+          country: locMatch ? locMatch[1].trim().toLowerCase() : "",
+          latencyMs: Math.max(1, Date.now() - t0)
+        };
+      }
+    }
+  } catch {
+    // Try ipify fallback
+  } finally {
+    clearTimeout(timer1);
+  }
+
+  const t1 = Date.now();
+  const ctrl2 = new AbortController();
+  const timer2 = setTimeout(() => ctrl2.abort(), timeoutMs);
+  try {
+    const res2 = await fetch("https://api.ipify.org?format=json", { cache: "no-store", signal: ctrl2.signal });
+    if (res2.ok) {
+      const d = await res2.json();
+      if (d && d.ip) {
+        return {
+          ok: true,
+          ip: String(d.ip).trim(),
+          country: "",
+          latencyMs: Math.max(1, Date.now() - t1)
+        };
+      }
+    }
+  } catch {
+    // Dead or blocked
+  } finally {
+    clearTimeout(timer2);
+  }
+
+  return { ok: false };
+}
+
+async function connectExtensionOnlyCountry(countryCode, excludeCurrent = false) {
+  const mySeq = ++extConnectSeq;
+  const state = await getState();
+  const countryMeta = EXT_COUNTRIES.find((c) => c.code === countryCode) || { code: countryCode, name: countryCode.toUpperCase() };
+
+  if (excludeCurrent && state.activeExtProxy && state.activeExtProxy.host) {
+    markProxyDead(state.activeExtProxy.host, state.activeExtProxy.port);
+  }
+
+  await saveState({
+    mode: "extension",
+    selectedExtCountry: countryCode,
+    extBusy: true,
+    extStatusText: `Finding ${countryMeta.name} relays...`
+  });
+
+  // Always clear proxy to DIRECT before downloading candidate lists
+  await setProxyConfigAsync({ mode: "direct" });
+
+  const candidates = await fetchExtCountryCandidates(countryCode);
+  if (mySeq !== extConnectSeq) {
+    return { success: false, cancelled: true };
+  }
+
+  if (candidates.length === 0) {
+    await saveState({ connected: false, extBusy: false, extStatusText: "", activeExtProxy: null });
+    await applyPrivacySettings({ ...state, connected: false }, false);
+    return { success: false, error: `No proxy list found for ${countryMeta.name}. Try another country or Custom Proxy.` };
+  }
+
+  const maxTry = Math.min(candidates.length, 14);
+  for (let i = 0; i < maxTry; i++) {
+    if (mySeq !== extConnectSeq) {
+      return { success: false, cancelled: true };
+    }
+    const cand = candidates[i];
+    await saveState({ extStatusText: `Verifying ${countryMeta.name} (${i + 1}/${maxTry})...` });
+
+    const pac = buildPacScript(cand, !!state.bypassLan, getCombinedBypass(state, null));
+    const setRes = await setProxyConfigAsync({ mode: "pac_script", pacScript: { data: pac } });
+    if (!setRes.ok) continue;
+
+    const probe = await probeCurrentProxyEgress(2300);
+    if (mySeq !== extConnectSeq) {
+      return { success: false, cancelled: true };
+    }
+
+    if (probe.ok) {
+      const activeExtProxy = {
+        scheme: cand.scheme,
+        host: cand.host,
+        port: cand.port,
+        country: (probe.country || cand.country || countryCode).toLowerCase(),
+        ip: probe.ip || cand.host,
+        latencyMs: probe.latencyMs
+      };
+      const nextState = {
+        ...state,
+        mode: "extension",
+        connected: true,
+        selectedExtCountry: countryCode,
+        activeExtProxy,
+        extBusy: false,
+        extStatusText: ""
+      };
+      await saveState(nextState);
+      await applyProxySettings(nextState, null);
+      await applyPrivacySettings(nextState, false);
+      return { success: true, activeExtProxy };
+    }
+
+    markProxyDead(cand.host, cand.port);
+  }
+
+  await setProxyConfigAsync({ mode: "direct" });
+  await saveState({ connected: false, extBusy: false, extStatusText: "", activeExtProxy: null });
+  chrome.action.setBadgeText({ text: "" });
+  await applyPrivacySettings({ ...state, connected: false }, false);
+  return {
+    success: false,
+    error: `No reachable ${countryMeta.name} proxy right now. Try another country, Custom Proxy, or Desktop VPN.`
+  };
+}
+
 chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
   (async () => {
     try {
@@ -270,13 +580,85 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
 
       if (request.type === "GET_STATE") {
         const coreStatus = await syncAllWithCore(state);
-        sendResponse({ success: true, state, presetServers: PRESET_SERVERS, coreStatus });
+        let desktopServers = cachedDesktopServers;
+        if (state.mode === "desktop" && coreStatus && (request.includeServers || cachedDesktopServers.length === 0)) {
+          const srvResp = await fetchCoreServers(!!request.refreshServers);
+          if (srvResp && Array.isArray(srvResp.servers)) {
+            desktopServers = srvResp.servers;
+          }
+        }
+        sendResponse({
+          success: true,
+          state,
+          presetServers: PRESET_SERVERS,
+          extCountries: EXT_COUNTRIES,
+          desktopServers,
+          coreStatus
+        });
+        return;
+      }
+
+      if (request.type === "REFRESH_DESKTOP_SERVERS") {
+        const srvResp = await fetchCoreServers(true);
+        if (!srvResp) {
+          sendResponse({ success: false, error: "Desktop Core offline" });
+          return;
+        }
+        sendResponse({ success: true, desktopServers: srvResp.servers || [] });
+        return;
+      }
+
+      if (request.type === "SET_MODE") {
+        const nextMode = request.mode === "extension" ? "extension" : "desktop";
+        if (nextMode !== state.mode) {
+          extConnectSeq++; // abort any active extension probe loop
+          const updated = {
+            ...state,
+            mode: nextMode,
+            connected: false,
+            extBusy: false,
+            extStatusText: "",
+            activeExtProxy: null
+          };
+          await saveState(updated);
+          const coreStatus = await syncAllWithCore(updated);
+          sendResponse({ success: true, state: updated, coreStatus });
+          return;
+        }
+        sendResponse({ success: true, state });
         return;
       }
 
       if (request.type === "TOGGLE_CONNECT") {
+        if (state.mode === "extension") {
+          if (state.connected || state.extBusy) {
+            extConnectSeq++;
+            const next = { ...state, connected: false, extBusy: false, extStatusText: "", activeExtProxy: null };
+            await saveState(next);
+            const coreStatus = await syncAllWithCore(next);
+            sendResponse({ success: true, connected: false, state: next, coreStatus });
+            return;
+          }
+          if (state.selectedExtCountry === "custom") {
+            const next = { ...state, connected: true, extBusy: false, extStatusText: "" };
+            await saveState(next);
+            const coreStatus = await syncAllWithCore(next);
+            sendResponse({ success: true, connected: true, state: next, coreStatus });
+            return;
+          }
+          const connRes = await connectExtensionOnlyCountry(state.selectedExtCountry || "auto", false);
+          if (!connRes.success) {
+            sendResponse({ success: false, error: connRes.error || "Connection failed" });
+            return;
+          }
+          const updated = await getState();
+          sendResponse({ success: true, connected: true, state: updated });
+          return;
+        }
+
+        // Desktop mode
         const nextConnected = !state.connected;
-        if (nextConnected && state.selectedServer !== "custom") {
+        if (nextConnected) {
           const preCheck = await fetchCoreStatus();
           if (!preCheck) {
             state.connected = false;
@@ -284,12 +666,24 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
             await syncAllWithCore(state);
             sendResponse({
               success: false,
-              error: "Desktop Core offline. Open VortuVPN.exe first (or pick Custom Proxy).",
+              error: "Desktop Core offline. Open VortuVPN.exe or switch to Extension Only mode.",
               coreStatus: null
             });
             return;
           }
+          if (String(state.selectedServer || "").startsWith("desktop_srv:")) {
+            const srvId = state.selectedServer.slice("desktop_srv:".length);
+            const connRes = await connectCoreServer(srvId);
+            if (!connRes.ok) {
+              const errMsg = (connRes.data && connRes.data.error) || connRes.error || "Failed to connect Desktop VPN server.";
+              sendResponse({ success: false, error: errMsg });
+              return;
+            }
+          }
+        } else if (String(state.selectedServer || "").startsWith("desktop_srv:")) {
+          await disconnectCoreServer();
         }
+
         state.connected = nextConnected;
         await saveState({ connected: state.connected });
         const coreStatus = await syncAllWithCore(state);
@@ -297,10 +691,59 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
         return;
       }
 
+      if (request.type === "SWITCH_EXT_NODE") {
+        if (state.mode !== "extension" || state.selectedExtCountry === "custom") {
+          sendResponse({ success: false, error: "Switch node applies to Extension Only country mode." });
+          return;
+        }
+        const connRes = await connectExtensionOnlyCountry(state.selectedExtCountry || "auto", true);
+        if (!connRes.success) {
+          sendResponse({ success: false, error: connRes.error || "No alternate node available." });
+          return;
+        }
+        const updated = await getState();
+        sendResponse({ success: true, state: updated });
+        return;
+      }
+
       if (request.type === "SET_SERVER") {
+        if (state.mode === "extension") {
+          const nextCountry = request.serverId || "auto";
+          await saveState({ selectedExtCountry: nextCountry, activeExtProxy: null });
+          if (state.connected) {
+            if (nextCountry === "custom") {
+              const updated = { ...state, selectedExtCountry: "custom", connected: true, activeExtProxy: null };
+              await saveState(updated);
+              await syncAllWithCore(updated);
+              sendResponse({ success: true, selectedExtCountry: nextCountry, state: updated });
+              return;
+            }
+            const connRes = await connectExtensionOnlyCountry(nextCountry, false);
+            if (!connRes.success) {
+              sendResponse({ success: false, error: connRes.error || "Failed to switch country proxy." });
+              return;
+            }
+            const updated = await getState();
+            sendResponse({ success: true, selectedExtCountry: nextCountry, state: updated });
+            return;
+          }
+          sendResponse({ success: true, selectedExtCountry: nextCountry });
+          return;
+        }
+
+        // Desktop mode
         state.selectedServer = request.serverId;
         await saveState({ selectedServer: state.selectedServer });
         if (state.connected) {
+          if (String(state.selectedServer || "").startsWith("desktop_srv:")) {
+            const srvId = state.selectedServer.slice("desktop_srv:".length);
+            const connRes = await connectCoreServer(srvId);
+            if (!connRes.ok) {
+              const errMsg = (connRes.data && connRes.data.error) || connRes.error || "Failed to switch VPN server.";
+              sendResponse({ success: false, error: errMsg });
+              return;
+            }
+          }
           await syncAllWithCore(state);
         }
         sendResponse({ success: true, selectedServer: state.selectedServer });
@@ -310,7 +753,7 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
       if (request.type === "SET_CUSTOM_PROXY") {
         state.customProxy = normalizeCustomProxy(request.proxy);
         await saveState({ customProxy: state.customProxy });
-        if (state.connected && state.selectedServer === "custom") {
+        if (state.connected && state.mode === "extension" && state.selectedExtCountry === "custom") {
           await syncAllWithCore(state);
         }
         sendResponse({ success: true, customProxy: state.customProxy });
@@ -358,22 +801,14 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
       }
 
       if (request.type === "DISCONNECT_CORE_L3") {
-        try {
-          const res = await fetch(`${BRIDGE_URL}/api/disconnect`, {
-            method: "POST",
-            headers: { "X-VortuVPN-Extension": "1" }
-          });
-          const data = await res.json();
-          sendResponse({ success: res.ok, coreStatus: data });
-        } catch (err) {
-          sendResponse({ success: false, error: err.message });
-        }
+        const res = await disconnectCoreServer();
+        sendResponse({ success: res.ok, coreStatus: res.data, error: res.error });
         return;
       }
 
       sendResponse({ success: false, error: "Unknown action" });
     } catch (err) {
-      sendResponse({ success: false, error: err.message });
+      sendResponse({ success: false, error: err && err.message ? err.message : "Error" });
     }
   })();
   return true;
@@ -381,10 +816,12 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
 
 chrome.runtime.onStartup.addListener(async () => {
   const state = await getState();
-  await syncAllWithCore(state);
+  await saveState({ extBusy: false, extStatusText: "" });
+  await syncAllWithCore({ ...state, extBusy: false, extStatusText: "" });
 });
 
 chrome.runtime.onInstalled.addListener(async () => {
   const state = await getState();
-  await syncAllWithCore(state);
+  await saveState({ extBusy: false, extStatusText: "" });
+  await syncAllWithCore({ ...state, extBusy: false, extStatusText: "" });
 });

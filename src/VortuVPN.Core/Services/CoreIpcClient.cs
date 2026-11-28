@@ -151,12 +151,11 @@ public sealed class CoreIpcClient : IDisposable
     public Task<ShieldStatsResult> GetShieldStatsAsync(CancellationToken ct = default)
         => CallAsync<ShieldStatsResult>("get_shield", null, 3000, ct);
 
-    public Task<TunnelStatus> ConnectAsync(
+    private static object BuildConnectParams(
         VpnProfile profile,
         bool enableKillSwitch,
-        string adapterName = "VortuVPN0",
-        bool shieldEnabled = true,
-        CancellationToken ct = default)
+        string adapterName,
+        bool shieldEnabled)
     {
         var bypass = new List<string>(profile.BypassCidrs);
         if (profile.BypassLan)
@@ -167,7 +166,7 @@ public sealed class CoreIpcClient : IDisposable
             }
         }
 
-        var paramsObj = new
+        return new
         {
             protocol = profile.IsOpenVpn ? "openvpn" : "wireguard",
             profile_name = profile.Name,
@@ -193,8 +192,39 @@ public sealed class CoreIpcClient : IDisposable
             ovpn_username = profile.Username,
             ovpn_password = profile.Password
         };
-        return CallAsync<TunnelStatus>("connect", paramsObj, 45000, ct);
     }
+
+    public Task<int> SyncCatalogAsync(
+        IEnumerable<VpnProfile> profiles,
+        bool enableKillSwitch,
+        bool shieldEnabled,
+        CancellationToken ct = default)
+    {
+        var entries = profiles.Select(p => new
+        {
+            id = p.Id,
+            name = p.Name,
+            protocol = p.IsOpenVpn ? "OpenVPN" : "WireGuard",
+            region = p.Region,
+            country_code = string.IsNullOrWhiteSpace(p.CountryCode) ? p.ResolveCountryCode() : p.CountryCode,
+            endpoint = p.Endpoint,
+            latency_ms = p.LastLatencyMs,
+            config = BuildConnectParams(p, enableKillSwitch, p.IsOpenVpn ? "VortuVPN-OVPN" : "VortuVPN0", shieldEnabled)
+        }).ToArray();
+
+        return CallAsync<int>("sync_catalog", new { entries }, 6000, ct);
+    }
+
+    public Task<bool> ClearRequestedProfileAsync(CancellationToken ct = default)
+        => CallAsync<bool>("clear_requested_profile", null, 3000, ct);
+
+    public Task<TunnelStatus> ConnectAsync(
+        VpnProfile profile,
+        bool enableKillSwitch,
+        string adapterName = "VortuVPN0",
+        bool shieldEnabled = true,
+        CancellationToken ct = default)
+        => CallAsync<TunnelStatus>("connect", BuildConnectParams(profile, enableKillSwitch, adapterName, shieldEnabled), 45000, ct);
 
     public Task<TunnelStatus> DisconnectAsync(CancellationToken ct = default)
         => CallAsync<TunnelStatus>("disconnect", null, 8000, ct);

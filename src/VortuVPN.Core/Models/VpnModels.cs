@@ -251,6 +251,9 @@ public sealed class TunnelStatus
     [JsonPropertyName("external_disconnect")]
     public bool ExternalDisconnect { get; set; }
 
+    [JsonPropertyName("requested_profile_id")]
+    public string? RequestedProfileId { get; set; }
+
     [JsonPropertyName("proxy_port")]
     public int ProxyPort { get; set; }
 

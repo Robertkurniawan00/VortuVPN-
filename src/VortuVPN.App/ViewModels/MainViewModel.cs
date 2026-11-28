@@ -96,6 +96,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         }
         Profiles.CollectionChanged += (_, _) =>
         {
+            _catalogSyncedToCore = false;
             OnPropertyChanged(nameof(HasNoProfiles));
             OnPropertyChanged(nameof(HeroSubText));
         };
@@ -620,6 +621,8 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
            .Distinct(StringComparer.OrdinalIgnoreCase)
            .ToList();
 
+    private bool _catalogSyncedToCore;
+
     private async Task SyncProtectionOnStartupAsync()
     {
         try
@@ -627,10 +630,35 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             if (!await TunnelManager.IsPipeReachableAsync(_cts.Token)) return;
             await SyncShieldToCoreAsync();
             await SyncAppGuardToCoreAsync();
+            await SyncCatalogToCoreAsync();
         }
         catch
         {
             // Ignore when daemon not started yet
+        }
+    }
+
+    private async Task SyncCatalogToCoreAsync()
+    {
+        try
+        {
+            if (!await TunnelManager.IsPipeReachableAsync(_cts.Token)) return;
+            List<VpnProfile> snapshot = [];
+            var disp = System.Windows.Application.Current?.Dispatcher;
+            if (disp is not null)
+            {
+                await disp.InvokeAsync(() => snapshot = Profiles.ToList());
+            }
+            else
+            {
+                snapshot = Profiles.ToList();
+            }
+            await _tunnel.Ipc.SyncCatalogAsync(snapshot, KillSwitchEnabled, ThreatShieldEnabled, _cts.Token);
+            _catalogSyncedToCore = true;
+        }
+        catch
+        {
+            // Non-fatal when core is offline
         }
     }
 
@@ -961,6 +989,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                     }
                 }
                 _store.SaveAll(Profiles);
+                _ = SyncCatalogToCoreAsync();
                 if (pruned > 0)
                 {
                     AppendLog($"[health] Auto-pruned {pruned} offline/unreachable public relay(s); {Profiles.Count} verified node(s) ready.");
@@ -1081,6 +1110,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                 SelectedProfile = Profiles.FirstOrDefault(p => p.Id == previousId);
             }
             _store.SaveAll(Profiles);
+            _ = SyncCatalogToCoreAsync();
         }
         catch (Exception ex)
         {
@@ -1440,6 +1470,40 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                         continue;
                     }
 
+                    if (!_catalogSyncedToCore)
+                    {
+                        await SyncCatalogToCoreAsync();
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(st.RequestedProfileId) && !IsBusy)
+                    {
+                        string reqId = st.RequestedProfileId;
+                        try { await _tunnel.Ipc.ClearRequestedProfileAsync(ct); } catch { }
+                        var dispReq = System.Windows.Application.Current?.Dispatcher;
+                        if (dispReq is not null)
+                        {
+                            await dispReq.InvokeAsync(() =>
+                            {
+                                var target = Profiles.FirstOrDefault(p => string.Equals(p.Id, reqId, StringComparison.OrdinalIgnoreCase));
+                                if (target is not null)
+                                {
+                                    SelectedProfile = target;
+                                    AppendLog($"[bridge] Extension requested server switch: '{target.Name}' ({target.Endpoint})");
+                                    if (!IsConnected && !IsConnecting && ConnectToggleCommand.CanExecute(null))
+                                    {
+                                        ConnectToggleCommand.Execute(null);
+                                    }
+                                    else if (IsConnected)
+                                    {
+                                        _ = SwitchTunnelFromExtensionAsync(target);
+                                    }
+                                }
+                            });
+                        }
+                        continue;
+                    }
+
+                    bool wasConnectedBefore = IsConnected;
                     if (st.ExternalDisconnect &&
                         string.Equals(st.State, "Disconnected", StringComparison.OrdinalIgnoreCase))
                     {
@@ -1512,6 +1576,24 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                     }
 
                     ApplyTunnelStatus(st);
+                    if (!wasConnectedBefore && IsConnected && _tunnel.ActiveProfile is null)
+                    {
+                        var dispExt = System.Windows.Application.Current?.Dispatcher;
+                        if (dispExt is not null)
+                        {
+                            await dispExt.InvokeAsync(() =>
+                            {
+                                var matched = Profiles.FirstOrDefault(p =>
+                                    string.Equals(p.Endpoint, st.Endpoint, StringComparison.OrdinalIgnoreCase) ||
+                                    string.Equals(p.Name, st.ProfileName, StringComparison.OrdinalIgnoreCase));
+                                if (matched is not null) SelectedProfile = matched;
+                            });
+                        }
+                        AppendLog($"[bridge] Tunnel connected via browser extension: {st.ProfileName} ({st.Endpoint})");
+                        CheckDnsResolvers();
+                        _ = RefreshRoutesAsync();
+                        _ = RefreshPublicIpAsync();
+                    }
                     if (shieldStats is not null) ApplyShieldStats(shieldStats);
                 }
                 catch (OperationCanceledException)
@@ -1527,6 +1609,39 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         catch (OperationCanceledException)
         {
             // Normal shutdown
+        }
+    }
+
+    private async Task SwitchTunnelFromExtensionAsync(VpnProfile target)
+    {
+        if (IsBusy) return;
+        EnterBusy();
+        try
+        {
+            TunnelState = "Connecting";
+            var st = await _tunnel.ConnectAsync(
+                target,
+                KillSwitchEnabled,
+                ThreatShieldEnabled,
+                AppGuardEnabled ? _protection.BlockedApps : [],
+                AppGuardEnabled ? _protection.VpnOnlyApps : [],
+                ParseCustomDomains(CustomBlockedDomainsText),
+                _cts.Token);
+            ApplyTunnelStatus(st);
+            CheckDnsResolvers();
+            _ = RefreshRoutesAsync();
+            _ = RefreshPublicIpAsync();
+        }
+        catch (Exception ex)
+        {
+            _lastErrorText = ex.Message;
+            TunnelState = "Error";
+            OnPropertyChanged(nameof(HeroSubText));
+            AppendLog($"[error] Extension switch failed: {ex.Message}");
+        }
+        finally
+        {
+            ExitBusy();
         }
     }
 

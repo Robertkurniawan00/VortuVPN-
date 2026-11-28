@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "VortuVPN & Browser Shield",
-  "version": "1.1.0",
-  "description": "High-speed SOCKS5/HTTP proxy bridge, live Desktop L3 telemetry, per-site PAC split-tunneling, WebRTC leak shield & tracker blocker.",
+  "version": "1.2.0",
+  "description": "2-mode browser VPN: Desktop L3 server switcher & SOCKS5/HTTP bridge + standalone Extension-Only country proxies, split-tunneling & shields.",
   "permissions": [
     "proxy",
     "storage",

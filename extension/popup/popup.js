@@ -1,4 +1,11 @@
-// VortuVPN Extension - Popup Controller (v1.1)
+// VortuVPN Extension - Popup Controller (v1.2 · 2-Mode Desktop & Extension-Only)
+
+const COUNTRY_EMOJI = {
+  auto: "⚡", sg: "🇸🇬", jp: "🇯🇵", kr: "🇰🇷", us: "🇺🇸", gb: "🇬🇧",
+  de: "🇩🇪", nl: "🇳🇱", fr: "🇫🇷", ca: "🇨🇦", au: "🇦🇺", hk: "🇭🇰",
+  tw: "🇹🇼", in: "🇮🇳", th: "🇹🇭", vn: "🇻🇳", my: "🇲🇾", ru: "🇷🇺",
+  id: "🇮🇩", ch: "🇨🇭", se: "🇸🇪"
+};
 
 document.addEventListener("DOMContentLoaded", async () => {
   const btnToggleConnect = document.getElementById("btnToggleConnect");
@@ -7,6 +14,16 @@ document.addEventListener("DOMContentLoaded", async () => {
   const subtext = document.getElementById("connectionSub");
   const txtPublicIP = document.getElementById("txtPublicIP");
   const txtPing = document.getElementById("txtPing");
+
+  const btnModeDesktop = document.getElementById("btnModeDesktop");
+  const btnModeExtension = document.getElementById("btnModeExtension");
+  const desktopSyncCard = document.getElementById("desktopSyncCard");
+  const extStandaloneCard = document.getElementById("extStandaloneCard");
+  const extRelayText = document.getElementById("extRelayText");
+  const btnSwitchExtNode = document.getElementById("btnSwitchExtNode");
+  const lblServerSelect = document.getElementById("lblServerSelect");
+  const btnRefreshServers = document.getElementById("btnRefreshServers");
+
   const serverSelect = document.getElementById("serverSelect");
   const customProxySection = document.getElementById("customProxySection");
   const customScheme = document.getElementById("customScheme");
@@ -30,6 +47,10 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   let activeDomain = "";
   let cachedBypassDomains = [];
+  let cachedDesktopServers = [];
+  let cachedExtCountries = [];
+  let lastDropdownSignature = "";
+  let localErrorOverride = "";
 
   function sendMsg(payload, onSuccess, onError) {
     chrome.runtime.sendMessage(payload, (resp) => {
@@ -59,11 +80,87 @@ document.addEventListener("DOMContentLoaded", async () => {
     return ((bps || 0) * 8 / 1_000_000).toFixed(2);
   }
 
+  function renderServerOptions(state, desktopServers, extCountries) {
+    const mode = state.mode === "extension" ? "extension" : "desktop";
+    const srvList = Array.isArray(desktopServers) ? desktopServers : [];
+    const cntList = Array.isArray(extCountries) ? extCountries : [];
+
+    const sig = mode === "extension"
+      ? `ext|${cntList.length}`
+      : `desk|${srvList.map((s) => `${s.id}:${s.latency_ms || ""}`).join(",")}`;
+
+    if (sig !== lastDropdownSignature) {
+      lastDropdownSignature = sig;
+      while (serverSelect.firstChild) {
+        serverSelect.removeChild(serverSelect.firstChild);
+      }
+
+      if (mode === "extension") {
+        const optAuto = document.createElement("option");
+        optAuto.value = "auto";
+        optAuto.textContent = "⚡ Auto Fastest (Global)";
+        serverSelect.appendChild(optAuto);
+
+        const grp = document.createElement("optgroup");
+        grp.label = "Country Proxies (Extension Only)";
+        for (const c of cntList) {
+          if (c.code === "auto") continue;
+          const opt = document.createElement("option");
+          opt.value = c.code;
+          const flag = COUNTRY_EMOJI[c.code] || "🌐";
+          opt.textContent = `${flag} ${c.name} (${c.code.toUpperCase()})`;
+          grp.appendChild(opt);
+        }
+        serverSelect.appendChild(grp);
+
+        const optCustom = document.createElement("option");
+        optCustom.value = "custom";
+        optCustom.textContent = "⚙ Custom SOCKS5 / HTTP Proxy";
+        serverSelect.appendChild(optCustom);
+      } else {
+        const optS5 = document.createElement("option");
+        optS5.value = "desktop_socks5";
+        optS5.textContent = "Shield Proxy Only · SOCKS5 (:10808)";
+        serverSelect.appendChild(optS5);
+
+        const optHttp = document.createElement("option");
+        optHttp.value = "desktop_http";
+        optHttp.textContent = "Shield Proxy Only · HTTP (:10808)";
+        serverSelect.appendChild(optHttp);
+
+        if (srvList.length > 0) {
+          const grp = document.createElement("optgroup");
+          grp.label = "Desktop VPN Country Servers";
+          for (const s of srvList) {
+            const opt = document.createElement("option");
+            opt.value = `desktop_srv:${s.id}`;
+            const cc = (s.country_code || "globe").toLowerCase();
+            const flag = COUNTRY_EMOJI[cc] || `[${cc.toUpperCase()}]`;
+            const lat = typeof s.latency_ms === "number" ? ` · ${Math.round(s.latency_ms)} ms` : "";
+            const proto = s.protocol === "OpenVPN" ? "OVPN" : "WG";
+            opt.textContent = `${flag} ${s.name} (${proto}${lat})`;
+            grp.appendChild(opt);
+          }
+          serverSelect.appendChild(grp);
+        }
+      }
+    }
+
+    const desiredVal = mode === "extension"
+      ? (state.selectedExtCountry || "auto")
+      : (state.selectedServer || "desktop_socks5");
+
+    const hasOption = Array.from(serverSelect.options).some((o) => o.value === desiredVal);
+    if (hasOption) {
+      serverSelect.value = desiredVal;
+    }
+  }
+
   function syncCoreUI(coreStatus) {
     if (!coreStatus) {
       coreOnlineBadge.textContent = "Offline";
       coreOnlineBadge.className = "mini-pill offline";
-      coreDetailText.textContent = "Open VortuVPN.exe to connect";
+      coreDetailText.textContent = "Open VortuVPN.exe or use Extension Only";
       btnDisconnectCoreL3.classList.add("hidden");
       if (lblTrackerShield) lblTrackerShield.textContent = "Threat & Ad Shield";
       return;
@@ -97,50 +194,116 @@ document.addEventListener("DOMContentLoaded", async () => {
     btnToggleSiteBypass.classList.toggle("active", isBypassed);
   }
 
-  function syncUI(state, presetServers, coreStatus) {
+  function syncUI(state, coreStatus, desktopServers, extCountries) {
+    if (Array.isArray(desktopServers)) cachedDesktopServers = desktopServers;
+    if (Array.isArray(extCountries)) cachedExtCountries = extCountries;
     cachedBypassDomains = Array.isArray(state.bypassDomains) ? state.bypassDomains : [];
 
-    if (state.connected) {
-      const isDesktopPreset = state.selectedServer !== "custom";
-      if (isDesktopPreset && !coreStatus) {
-        btnToggleConnect.classList.remove("connected");
-        statusBadge.textContent = "Wait";
+    const isExtMode = state.mode === "extension";
+    btnModeDesktop.classList.toggle("active", !isExtMode);
+    btnModeExtension.classList.toggle("active", isExtMode);
+    desktopSyncCard.classList.toggle("hidden", isExtMode);
+    extStandaloneCard.classList.toggle("hidden", !isExtMode);
+    lblServerSelect.textContent = isExtMode ? "Country Proxy (Standalone)" : "Desktop VPN Country / Proxy";
+    btnRefreshServers.classList.toggle("hidden", isExtMode);
+
+    renderServerOptions(state, cachedDesktopServers, cachedExtCountries);
+
+    btnToggleConnect.classList.remove("connected", "connecting");
+
+    if (isExtMode) {
+      customProxySection.classList.toggle("hidden", state.selectedExtCountry !== "custom");
+      btnSwitchExtNode.classList.toggle("hidden", !state.connected || state.selectedExtCountry === "custom");
+
+      if (state.extBusy) {
+        btnToggleConnect.classList.add("connecting");
+        statusBadge.textContent = "...";
         statusBadge.className = "status-badge disconnected";
-        headline.textContent = "Proxy Paused";
+        headline.textContent = "Connecting...";
         headline.style.color = "#F59E0B";
-        subtext.textContent = "Desktop Core offline — open VortuVPN.exe";
-      } else {
+        subtext.textContent = state.extStatusText || "Probing country relay...";
+        extRelayText.textContent = state.extStatusText || "Searching verified node...";
+      } else if (state.connected) {
         btnToggleConnect.classList.add("connected");
         statusBadge.textContent = "On";
         statusBadge.className = "status-badge connected";
         headline.style.color = "#2DD4BF";
 
-        if (!isDesktopPreset && state.customProxy) {
-          headline.textContent = "Protected";
+        if (state.selectedExtCountry === "custom" && state.customProxy) {
+          headline.textContent = "Protected · Custom";
           const sc = (state.customProxy.scheme || "socks5").toUpperCase();
-          subtext.textContent = `${sc} ${state.customProxy.host || "127.0.0.1"}:${state.customProxy.port || 10808}`;
-        } else if (coreStatus && coreStatus.state === "Connected") {
-          headline.textContent = "Protected · VPN";
-          subtext.textContent = coreStatus.profile_name || "VPN Tunnel Active";
+          subtext.textContent = `${sc} ${state.customProxy.host}:${state.customProxy.port}`;
+          extRelayText.textContent = `Custom ${sc} ${state.customProxy.host}:${state.customProxy.port}`;
+        } else if (state.activeExtProxy) {
+          const p = state.activeExtProxy;
+          const cc = (p.country || state.selectedExtCountry || "auto").toUpperCase();
+          headline.textContent = `Protected · ${cc}`;
+          subtext.textContent = `${(p.scheme || "socks5").toUpperCase()} ${p.ip || p.host} (${p.latencyMs || "--"} ms)`;
+          extRelayText.textContent = `Active node: ${p.host}:${p.port}`;
         } else {
-          headline.textContent = "Shield Proxy On";
-          const port = (coreStatus && coreStatus.proxy_port) || 10808;
-          subtext.textContent = `Local proxy :${port} · L3 VPN Off`;
+          headline.textContent = "Protected";
+          subtext.textContent = "Extension proxy active";
         }
+      } else {
+        statusBadge.textContent = "Off";
+        statusBadge.className = "status-badge disconnected";
+        if (localErrorOverride) {
+          headline.textContent = "Relay Unavailable";
+          headline.style.color = "#F59E0B";
+          subtext.textContent = localErrorOverride;
+        } else {
+          headline.textContent = "Not Connected";
+          headline.style.color = "#F3F6FA";
+          subtext.textContent = "Extension-Only proxy is off";
+        }
+        extRelayText.textContent = "Standalone · No Desktop App needed";
       }
     } else {
-      btnToggleConnect.classList.remove("connected");
-      statusBadge.textContent = "Off";
-      statusBadge.className = "status-badge disconnected";
-      headline.textContent = "Not Connected";
-      headline.style.color = "#F3F6FA";
-      subtext.textContent = "Browser proxy is off";
-    }
+      // Desktop Mode
+      customProxySection.classList.add("hidden");
+      if (state.connected) {
+        if (!coreStatus) {
+          statusBadge.textContent = "Wait";
+          statusBadge.className = "status-badge disconnected";
+          headline.textContent = "Proxy Paused";
+          headline.style.color = "#F59E0B";
+          subtext.textContent = "Desktop Core offline — try Extension Only";
+        } else {
+          btnToggleConnect.classList.add("connected");
+          statusBadge.textContent = "On";
+          statusBadge.className = "status-badge connected";
+          headline.style.color = "#2DD4BF";
 
-    if (state.selectedServer) {
-      serverSelect.value = state.selectedServer;
+          if (coreStatus.state === "Connected") {
+            headline.textContent = "Protected · VPN";
+            subtext.textContent = coreStatus.profile_name || "VPN Tunnel Active";
+          } else if (coreStatus.state === "Connecting") {
+            btnToggleConnect.classList.remove("connected");
+            btnToggleConnect.classList.add("connecting");
+            headline.textContent = "Connecting VPN...";
+            headline.style.color = "#F59E0B";
+            subtext.textContent = "Establishing Layer-3 tunnel...";
+          } else {
+            headline.textContent = "Shield Proxy On";
+            const port = coreStatus.proxy_port || 10808;
+            subtext.textContent = `Local proxy :${port} · L3 VPN Off`;
+          }
+        }
+      } else {
+        statusBadge.textContent = "Off";
+        statusBadge.className = "status-badge disconnected";
+        if (localErrorOverride) {
+          headline.textContent = "Connection Error";
+          headline.style.color = "#F59E0B";
+          subtext.textContent = localErrorOverride;
+        } else {
+          headline.textContent = "Not Connected";
+          headline.style.color = "#F3F6FA";
+          subtext.textContent = "Browser proxy is off";
+        }
+      }
+      syncCoreUI(coreStatus);
     }
-    customProxySection.classList.toggle("hidden", state.selectedServer !== "custom");
 
     if (state.customProxy) {
       customScheme.value = state.customProxy.scheme || "socks5";
@@ -153,7 +316,6 @@ document.addEventListener("DOMContentLoaded", async () => {
     chkBypassLan.checked = !!state.bypassLan;
     if (chkStreamBypass) chkStreamBypass.checked = !!state.streamBypass;
 
-    syncCoreUI(coreStatus);
     syncBypassButton();
   }
 
@@ -170,8 +332,8 @@ document.addEventListener("DOMContentLoaded", async () => {
     // Ignore restricted chrome:// or edge:// tabs
   }
 
-  sendMsg({ type: "GET_STATE" }, (resp) => {
-    syncUI(resp.state, resp.presetServers, resp.coreStatus);
+  sendMsg({ type: "GET_STATE", includeServers: true }, (resp) => {
+    syncUI(resp.state, resp.coreStatus, resp.desktopServers, resp.extCountries);
   });
 
   async function fetchPublicIP() {
@@ -202,7 +364,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         return;
       }
     } catch {
-      // Fallback if Cloudflare 1.1.1.1 is blocked or throttled on ISP
+      // Fallback
     }
 
     try {
@@ -215,7 +377,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         }
       }
     } catch {
-      // Fallback to ipify
+      // Fallback
     }
 
     try {
@@ -228,7 +390,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         }
       }
     } catch {
-      // Offline or blocked
+      // Offline
     }
 
     txtPublicIP.textContent = "Direct / Offline";
@@ -237,18 +399,20 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   async function measurePing() {
     txtPing.textContent = "...";
-    for (const host of ["8.8.8.8", "1.1.1.1"]) {
-      try {
-        const bridgeRes = await fetchWithTimeout(`http://127.0.0.1:10809/api/probe?host=${host}`, { cache: "no-store" }, 3000);
-        if (bridgeRes.ok) {
-          const probe = await bridgeRes.json();
-          if (probe && probe.reachable) {
-            txtPing.textContent = `${probe.latency_ms.toFixed(1)} ms`;
-            return;
+    if (btnModeDesktop.classList.contains("active")) {
+      for (const host of ["8.8.8.8", "1.1.1.1"]) {
+        try {
+          const bridgeRes = await fetchWithTimeout(`http://127.0.0.1:10809/api/probe?host=${host}`, { cache: "no-store" }, 3000);
+          if (bridgeRes.ok) {
+            const probe = await bridgeRes.json();
+            if (probe && probe.reachable) {
+              txtPing.textContent = `${probe.latency_ms.toFixed(1)} ms`;
+              return;
+            }
           }
+        } catch {
+          // Try fallback
         }
-      } catch {
-        // Try next probe host or browser fallback
       }
     }
 
@@ -266,17 +430,40 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   const pollTimer = setInterval(() => {
     sendMsg({ type: "GET_STATE" }, (sResp) => {
-      syncUI(sResp.state, sResp.presetServers, sResp.coreStatus);
+      syncUI(sResp.state, sResp.coreStatus, sResp.desktopServers, sResp.extCountries);
     });
-  }, 2000);
+  }, 1500);
   window.addEventListener("unload", () => clearInterval(pollTimer));
 
+  function handleModeSwitch(mode) {
+    localErrorOverride = "";
+    lastDropdownSignature = "";
+    sendMsg({ type: "SET_MODE", mode }, () => {
+      sendMsg({ type: "GET_STATE", includeServers: true }, (sResp) => {
+        syncUI(sResp.state, sResp.coreStatus, sResp.desktopServers, sResp.extCountries);
+        fetchPublicIP();
+        measurePing();
+      });
+    });
+  }
+
+  btnModeDesktop.addEventListener("click", () => handleModeSwitch("desktop"));
+  btnModeExtension.addEventListener("click", () => handleModeSwitch("extension"));
+
   btnToggleConnect.addEventListener("click", () => {
+    localErrorOverride = "";
+    btnToggleConnect.classList.add("connecting");
+    headline.textContent = "Connecting...";
+    headline.style.color = "#F59E0B";
+    subtext.textContent = btnModeExtension.classList.contains("active")
+      ? "Verifying country relay..."
+      : "Starting tunnel...";
+
     sendMsg(
       { type: "TOGGLE_CONNECT" },
       () => {
-        sendMsg({ type: "GET_STATE" }, (sResp) => {
-          syncUI(sResp.state, sResp.presetServers, sResp.coreStatus);
+        sendMsg({ type: "GET_STATE", includeServers: true }, (sResp) => {
+          syncUI(sResp.state, sResp.coreStatus, sResp.desktopServers, sResp.extCountries);
           setTimeout(() => {
             fetchPublicIP();
             measurePing();
@@ -284,21 +471,87 @@ document.addEventListener("DOMContentLoaded", async () => {
         });
       },
       (errMsg) => {
-        headline.textContent = "Core Offline";
-        headline.style.color = "#F59E0B";
-        subtext.textContent = errMsg;
+        localErrorOverride = errMsg;
+        sendMsg({ type: "GET_STATE" }, (sResp) => {
+          syncUI(sResp.state, sResp.coreStatus, sResp.desktopServers, sResp.extCountries);
+        });
+      }
+    );
+  });
+
+  btnSwitchExtNode.addEventListener("click", () => {
+    localErrorOverride = "";
+    btnSwitchExtNode.textContent = "Switching...";
+    btnSwitchExtNode.disabled = true;
+    sendMsg(
+      { type: "SWITCH_EXT_NODE" },
+      () => {
+        btnSwitchExtNode.textContent = "Switch Node";
+        btnSwitchExtNode.disabled = false;
+        sendMsg({ type: "GET_STATE" }, (sResp) => {
+          syncUI(sResp.state, sResp.coreStatus, sResp.desktopServers, sResp.extCountries);
+          fetchPublicIP();
+          measurePing();
+        });
+      },
+      (errMsg) => {
+        btnSwitchExtNode.textContent = "Switch Node";
+        btnSwitchExtNode.disabled = false;
+        localErrorOverride = errMsg;
+        sendMsg({ type: "GET_STATE" }, (sResp) => {
+          syncUI(sResp.state, sResp.coreStatus, sResp.desktopServers, sResp.extCountries);
+        });
+      }
+    );
+  });
+
+  btnRefreshServers.addEventListener("click", () => {
+    btnRefreshServers.textContent = "...";
+    btnRefreshServers.disabled = true;
+    sendMsg(
+      { type: "REFRESH_DESKTOP_SERVERS" },
+      (resp) => {
+        btnRefreshServers.textContent = "↻ Refresh";
+        btnRefreshServers.disabled = false;
+        cachedDesktopServers = resp.desktopServers || [];
+        lastDropdownSignature = "";
+        sendMsg({ type: "GET_STATE" }, (sResp) => {
+          syncUI(sResp.state, sResp.coreStatus, cachedDesktopServers, sResp.extCountries);
+        });
+      },
+      () => {
+        btnRefreshServers.textContent = "↻ Refresh";
+        btnRefreshServers.disabled = false;
       }
     );
   });
 
   serverSelect.addEventListener("change", () => {
+    localErrorOverride = "";
     const serverId = serverSelect.value;
-    customProxySection.classList.toggle("hidden", serverId !== "custom");
-    sendMsg({ type: "SET_SERVER", serverId }, () => {
-      sendMsg({ type: "GET_STATE" }, (sResp) => {
-        syncUI(sResp.state, sResp.presetServers, sResp.coreStatus);
-      });
-    });
+    if (btnModeExtension.classList.contains("active")) {
+      customProxySection.classList.toggle("hidden", serverId !== "custom");
+    }
+    sendMsg(
+      { type: "SET_SERVER", serverId },
+      () => {
+        sendMsg({ type: "GET_STATE" }, (sResp) => {
+          syncUI(sResp.state, sResp.coreStatus, sResp.desktopServers, sResp.extCountries);
+          if (sResp.state && sResp.state.connected) {
+            setTimeout(() => {
+              fetchPublicIP();
+              measurePing();
+            }, 400);
+          }
+        });
+      },
+      (errMsg) => {
+        localErrorOverride = errMsg;
+        sendMsg({ type: "GET_STATE" }, (sResp) => {
+          syncUI(sResp.state, sResp.coreStatus, sResp.desktopServers, sResp.extCountries);
+        });
+      }
+    );
   });
 
   btnSaveCustomProxy.addEventListener("click", () => {
@@ -353,8 +606,8 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
 
   btnRefreshPing.addEventListener("click", () => {
-    sendMsg({ type: "GET_STATE" }, (sResp) => {
-      syncUI(sResp.state, sResp.presetServers, sResp.coreStatus);
+    sendMsg({ type: "GET_STATE", includeServers: true }, (sResp) => {
+      syncUI(sResp.state, sResp.coreStatus, sResp.desktopServers, sResp.extCountries);
     });
     measurePing();
     fetchPublicIP();

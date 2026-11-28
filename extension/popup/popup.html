@@ -17,9 +17,15 @@
       <div id="statusBadge" class="status-badge disconnected">Off</div>
     </header>
 
+    <!-- 2-Mode Switcher -->
+    <div class="mode-switcher" role="tablist" aria-label="VPN Mode">
+      <button id="btnModeDesktop" class="mode-tab active" type="button" data-mode="desktop">Desktop VPN</button>
+      <button id="btnModeExtension" class="mode-tab" type="button" data-mode="extension">Extension Only</button>
+    </div>
+
     <!-- Power Hero -->
     <main class="hero">
-      <button id="btnToggleConnect" class="power-button" title="Toggle Proxy">
+      <button id="btnToggleConnect" class="power-button" title="Toggle Connection">
         <svg class="power-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
           <path d="M18.36 6.64a9 9 0 1 1-12.73 0"></path>
           <line x1="12" y1="2" x2="12" y2="12"></line>
@@ -40,8 +46,8 @@
       </div>
     </main>
 
-    <!-- Desktop Sync Card -->
-    <section class="card compact-card">
+    <!-- Desktop Sync Card (Desktop Mode) -->
+    <section id="desktopSyncCard" class="card compact-card">
       <div class="card-row">
         <div class="card-meta">
           <span class="row-label">Desktop App</span>
@@ -52,23 +58,25 @@
       <button id="btnDisconnectCoreL3" class="btn-disconnect-l3 hidden">Disconnect Desktop VPN</button>
     </section>
 
-    <!-- Active Tab Bypass -->
-    <section id="siteBypassCard" class="card compact-card hidden">
+    <!-- Standalone Relay Card (Extension-Only Mode) -->
+    <section id="extStandaloneCard" class="card compact-card hidden">
       <div class="card-row">
         <div class="card-meta">
-          <span class="row-label">Current Site</span>
-          <span id="txtCurrentDomain" class="domain-name">-</span>
+          <span class="row-label">Extension-Only Proxy</span>
+          <span id="extRelayText" class="row-sub">Standalone · No Desktop App needed</span>
         </div>
-        <button id="btnToggleSiteBypass" class="btn-bypass-site">Bypass</button>
+        <button id="btnSwitchExtNode" class="btn-mini-action hidden" title="Try another node in this country">Switch Node</button>
       </div>
     </section>
 
-    <!-- Transport Mode -->
+    <!-- Country / Server Selector -->
     <section class="card compact-card">
+      <div class="card-row">
+        <span id="lblServerSelect" class="row-label">Location / Server</span>
+        <button id="btnRefreshServers" class="btn-mini-action" title="Refresh live server list">↻ Refresh</button>
+      </div>
       <select id="serverSelect" class="server-dropdown">
-        <option value="desktop_socks5">VortuVPN Local SOCKS5 (:10808)</option>
-        <option value="desktop_http">VortuVPN Local HTTP (:10808)</option>
-        <option value="custom">Custom Proxy</option>
+        <option value="desktop_socks5">Shield Proxy Only · SOCKS5 (:10808)</option>
       </select>
 
       <div id="customProxySection" class="custom-proxy-box hidden">
@@ -82,6 +90,17 @@
           <input type="number" id="customPort" class="custom-input port-input" placeholder="Port">
         </div>
         <button id="btnSaveCustomProxy" class="btn-save-proxy">Save</button>
+      </div>
+    </section>
+
+    <!-- Active Tab Bypass -->
+    <section id="siteBypassCard" class="card compact-card hidden">
+      <div class="card-row">
+        <div class="card-meta">
+          <span class="row-label">Current Site</span>
+          <span id="txtCurrentDomain" class="domain-name">-</span>
+        </div>
+        <button id="btnToggleSiteBypass" class="btn-bypass-site">Bypass</button>
       </div>
     </section>
 
