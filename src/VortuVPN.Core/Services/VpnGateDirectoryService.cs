@@ -66,15 +66,14 @@ public static class VpnGateDirectoryService
                 string label = $"{countryLong} · {mbps:0}M ({ip})";
 
                 var profile = OpenVpnConfigParser.Parse(ovpnText, label, flagCode);
-                bool isTcp = profile.Region.Contains("TCP", StringComparison.OrdinalIgnoreCase)
-                             || ovpnText.Contains("proto tcp", StringComparison.OrdinalIgnoreCase);
+                bool isTcp = OpenVpnConfigParser.IsTcp(ovpnText);
                 profile.Region = countryLong;
                 if (HasActiveAuthUserPass(ovpnText))
                 {
                     profile.Username = "vpn";
                     profile.Password = "vpn";
                 }
-                if (ping > 0) profile.LastLatencyMs = ping;
+                profile.LastLatencyMs = null;
                 if (isTcp)
                 {
                     parsed.Add((profile, score, mbps, true));
@@ -224,6 +223,45 @@ public static class VpnGateDirectoryService
             await tcp.ConnectAsync(host, port, linked.Token).ConfigureAwait(false);
             sw.Stop();
             return Math.Max(1.0, Math.Round(sw.Elapsed.TotalMilliseconds, 0));
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public static async Task<double?> ProbeOpenVpnUdpDaemonAsync(string endpoint, int timeoutMs = 1500, CancellationToken ct = default)
+    {
+        int colon = endpoint.LastIndexOf(':');
+        if (colon <= 0) return null;
+        string host = endpoint[..colon].Trim('[', ']');
+        if (!int.TryParse(endpoint[(colon + 1)..], out int port) || port <= 0) return null;
+
+        try
+        {
+            var addrs = await System.Net.Dns.GetHostAddressesAsync(host, ct).ConfigureAwait(false);
+            var ip = addrs.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork) ?? addrs.FirstOrDefault();
+            if (ip is null) return null;
+
+            using var udp = new UdpClient();
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            linked.CancelAfter(timeoutMs);
+
+            byte[] frame = new byte[14];
+            frame[0] = 0x38; // P_CONTROL_HARD_RESET_CLIENT_V2 (opcode 7 << 3)
+            RandomNumberGenerator.Fill(frame.AsSpan(1, 8));
+
+            var sw = Stopwatch.StartNew();
+            await udp.SendAsync(frame, frame.Length, new System.Net.IPEndPoint(ip, port)).ConfigureAwait(false);
+
+            var res = await udp.ReceiveAsync(linked.Token).ConfigureAwait(false);
+            sw.Stop();
+
+            if (res.Buffer.Length > 0 && (res.Buffer[0] >> 3) == 8) // P_CONTROL_HARD_RESET_SERVER_V2
+            {
+                return Math.Max(1.0, Math.Round(sw.Elapsed.TotalMilliseconds, 0));
+            }
+            return null;
         }
         catch
         {

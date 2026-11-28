@@ -39,6 +39,10 @@ public static class OpenVpnConfigParser
                     string port = parts.Length >= 3 ? parts[2].Trim() : "1194";
                     firstRemote = $"{host}:{port}";
                     hasRemote = true;
+                    if (parts.Length >= 4 && parts[3].Contains("tcp", StringComparison.OrdinalIgnoreCase))
+                    {
+                        proto = "tcp";
+                    }
                     break;
                 case "proto" when parts.Length >= 2:
                     proto = parts[1].Trim().ToLowerInvariant();
@@ -52,11 +56,13 @@ public static class OpenVpnConfigParser
         if (!hasRemote || string.IsNullOrWhiteSpace(firstRemote))
             throw new FormatException("Invalid .ovpn config: missing 'remote <host> <port>' directive.");
 
+        bool isTcp = proto.Contains("tcp", StringComparison.OrdinalIgnoreCase) || IsTcp(ovpnContent);
+
         var profile = new VpnProfile
         {
             Name = profileName,
             ProviderType = "OpenVPN",
-            Region = proto.Contains("tcp", StringComparison.OrdinalIgnoreCase) ? "OpenVPN TCP" : "OpenVPN UDP",
+            Region = isTcp ? "OpenVPN TCP" : "OpenVPN UDP",
             Endpoint = firstRemote,
             Mtu = mtu,
             OvpnConfig = ovpnContent,
@@ -68,6 +74,30 @@ public static class OpenVpnConfigParser
         string resolvedCode = profile.ResolveCountryCode();
         if (resolvedCode != "globe") profile.CountryCode = resolvedCode;
         return profile;
+    }
+
+    public static bool IsTcp(string ovpnContent)
+    {
+        if (string.IsNullOrWhiteSpace(ovpnContent)) return false;
+        foreach (var rawLine in ovpnContent.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            var line = rawLine.Trim();
+            int hashIdx = line.IndexOf('#');
+            if (hashIdx >= 0) line = line[..hashIdx].Trim();
+            int semiIdx = line.IndexOf(';');
+            if (semiIdx >= 0) line = line[..semiIdx].Trim();
+            if (string.IsNullOrEmpty(line)) continue;
+
+            var parts = line.Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length == 0) continue;
+
+            string directive = parts[0].ToLowerInvariant();
+            if (directive == "proto" && parts.Length >= 2 && parts[1].Contains("tcp", StringComparison.OrdinalIgnoreCase))
+                return true;
+            if (directive == "remote" && parts.Length >= 4 && parts[3].Contains("tcp", StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return ovpnContent.Contains("proto tcp", StringComparison.OrdinalIgnoreCase);
     }
 
     public static bool LooksLikeOpenVpn(string text)

@@ -200,9 +200,9 @@ func SanitizeConfig(rawOvpn string, mgmtPort int, authFilePath string, hasLegacy
 	b.WriteString("block-ipv6\n")
 	b.WriteString("rcvbuf 4194304\n")
 	b.WriteString("sndbuf 4194304\n")
-	b.WriteString("connect-timeout 6\n")
-	b.WriteString("connect-retry-max 2\n")
-	b.WriteString("resolv-retry 4\n")
+	b.WriteString("connect-timeout 5\n")
+	b.WriteString("connect-retry-max 1\n")
+	b.WriteString("resolv-retry 2\n")
 	b.WriteString(fmt.Sprintf("management 127.0.0.1 %d\n", mgmtPort))
 
 	if authFilePath != "" {
@@ -234,7 +234,7 @@ func hasEmbeddedClientCert(rawOvpn string) bool {
 	return strings.Contains(lower, "<cert>") && strings.Contains(lower, "<key>")
 }
 
-func extractSingleTcpRemote(rawOvpn string) (string, bool) {
+func extractTcpRemotes(rawOvpn string) ([]string, bool) {
 	isTcp := false
 	var remotes []string
 	cleaned := strings.ReplaceAll(strings.ReplaceAll(rawOvpn, "\r\n", "\n"), "\r", "\n")
@@ -258,13 +258,13 @@ func extractSingleTcpRemote(rawOvpn string) (string, bool) {
 			if len(fields) >= 3 {
 				port = fields[2]
 			}
+			if len(fields) >= 4 && strings.Contains(strings.ToLower(fields[3]), "tcp") {
+				isTcp = true
+			}
 			remotes = append(remotes, net.JoinHostPort(fields[1], port))
 		}
 	}
-	if isTcp && len(remotes) == 1 {
-		return remotes[0], true
-	}
-	return "", false
+	return remotes, isTcp
 }
 
 var errAuthFailed = fmt.Errorf("Authentication failed: invalid credentials or certificate rejected by VPN server")
@@ -273,12 +273,21 @@ var errAuthFailed = fmt.Errorf("Authentication failed: invalid credentials or ce
 // If authentication is rejected on a dual-capable VPNGate/SoftEther relay, it automatically retries once
 // with the alternate auth mode (certificate-only vs guest vpn/vpn credentials).
 func Start(rawOvpn, username, password string, dnsOverrides []string, bypassCIDRs []string, onExit func()) (*Runner, error) {
-	if ep, ok := extractSingleTcpRemote(rawOvpn); ok {
-		c, dialErr := net.DialTimeout("tcp", ep, 3500*time.Millisecond)
-		if dialErr != nil {
-			return nil, fmt.Errorf("VPN server %s is unreachable (%v)", ep, dialErr)
+	if remotes, isTcp := extractTcpRemotes(rawOvpn); isTcp && len(remotes) > 0 {
+		var reachable bool
+		var lastDialErr error
+		for _, ep := range remotes {
+			c, dialErr := net.DialTimeout("tcp", ep, 2500*time.Millisecond)
+			if dialErr == nil {
+				_ = c.Close()
+				reachable = true
+				break
+			}
+			lastDialErr = dialErr
 		}
-		_ = c.Close()
+		if !reachable {
+			return nil, fmt.Errorf("VPN server is unreachable (%v)", lastDialErr)
+		}
 	}
 
 	cleanUser := strings.NewReplacer("\r", "", "\n", "").Replace(strings.TrimSpace(username))
@@ -533,10 +542,10 @@ func startAttempt(rawOvpn, username, password string, useUserPass bool, dnsOverr
 			msg = "openvpn disconnected during handshake"
 		}
 		return nil, fmt.Errorf("%s", msg)
-	case <-time.After(16 * time.Second):
+	case <-time.After(14 * time.Second):
 		curSt := r.Stats().State
 		_ = r.Stop()
-		return nil, fmt.Errorf("OpenVPN connection timed out after 16s (%s)", curSt)
+		return nil, fmt.Errorf("OpenVPN connection timed out after 14s (%s)", curSt)
 	}
 
 	st := r.Stats()

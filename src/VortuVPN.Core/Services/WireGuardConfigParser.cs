@@ -21,9 +21,9 @@ public static class WireGuardConfigParser
             var line = rawLine.Trim();
             if (string.IsNullOrWhiteSpace(line)) continue;
 
-            // Parse optional VortuVPN Anti-DPI ObfsKey metadata comment (plus legacy tag compatibility)
+            // Parse optional VortuVPN Anti-DPI ObfsKey metadata comment
             if (line.StartsWith("# VortuVPN-ObfsKey", StringComparison.OrdinalIgnoreCase) ||
-                line.StartsWith("# NusaWire-ObfsKey", StringComparison.OrdinalIgnoreCase))
+                line.StartsWith("# Legacy-ObfsKey", StringComparison.OrdinalIgnoreCase))
             {
                 int idx = line.IndexOf('=');
                 if (idx > 0) profile.ObfsKey = line[(idx + 1)..].Trim();

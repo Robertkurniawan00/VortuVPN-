@@ -95,7 +95,7 @@ public static partial class InternetConfigDiscoveryService
 
                 if (profile.IsOpenVpn)
                 {
-                    bool isTcpOvpn = profile.OvpnConfig.Contains("proto tcp", StringComparison.OrdinalIgnoreCase);
+                    bool isTcpOvpn = OpenVpnConfigParser.IsTcp(profile.OvpnConfig);
                     if (isTcpOvpn)
                     {
                         double? rtt = await VpnGateDirectoryService.ProbeOpenVpnTcpDaemonAsync(profile.Endpoint, profile.OvpnConfig, 1800, ct).ConfigureAwait(false);
@@ -105,7 +105,7 @@ public static partial class InternetConfigDiscoveryService
                     }
                     else
                     {
-                        double? rtt = await TunnelManager.MeasureEndpointLatencyAsync(profile.Endpoint, preferTcpPort: false, ct).ConfigureAwait(false);
+                        double? rtt = await VpnGateDirectoryService.ProbeOpenVpnUdpDaemonAsync(profile.Endpoint, 1500, ct).ConfigureAwait(false);
                         if (!rtt.HasValue) return (Keep: false, Profile: profile);
                         profile.LastLatencyMs = rtt.Value;
                         return (Keep: true, Profile: profile);

@@ -378,14 +378,14 @@ public sealed class TunnelManager : IAsyncDisposable
                 }
                 if (p.IsOpenVpn)
                 {
-                    bool isTcpOvpn = p.OvpnConfig.Contains("proto tcp", StringComparison.OrdinalIgnoreCase);
+                    bool isTcpOvpn = OpenVpnConfigParser.IsTcp(p.OvpnConfig);
                     if (isTcpOvpn)
                     {
                         p.LastLatencyMs = await VpnGateDirectoryService.ProbeOpenVpnTcpDaemonAsync(p.Endpoint, p.OvpnConfig, 1800, ct).ConfigureAwait(false);
                     }
                     else
                     {
-                        p.LastLatencyMs = await MeasureEndpointLatencyAsync(p.Endpoint, preferTcpPort: false, ct).ConfigureAwait(false);
+                        p.LastLatencyMs = await VpnGateDirectoryService.ProbeOpenVpnUdpDaemonAsync(p.Endpoint, 1500, ct).ConfigureAwait(false);
                     }
                     return p;
                 }

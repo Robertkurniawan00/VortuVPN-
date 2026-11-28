@@ -10,7 +10,7 @@ VortuVPN is an open-source Layer-3 VPN client and self-hosted server solution fo
 
 ## Features
 
-- **Dual Protocol Support**: Native Layer-3 WireGuard via Wintun (`Noise_IKpsk2`) and portable OpenVPN 2.7.
+- **Dual Protocol Support**: Native Layer-3 WireGuard via Wintun (`Noise_IKpsk2`) and portable OpenVPN 2.6.14.
 - **Hardware & Kernel Leak Protection**: Dynamic Windows Filtering Platform (WFP) sessions for zero-leak IPv4/IPv6 kill-switch and per-process application blocking.
 - **Background Core Service**: Windows service (`VortuVPNCore`) running with ACL-secured Named Pipe IPC (`\\.\pipe\VortuVPNCore`), allowing client operations without requiring elevation prompts on every launch.
 - **Local Proxy & DNS Shield**: Embedded SOCKS5/HTTP CONNECT proxy and DNS resolver blocking malware, ads, and telemetry domains.

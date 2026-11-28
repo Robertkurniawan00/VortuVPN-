@@ -876,9 +876,13 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
     private static bool IsPublicAutoRelay(VpnProfile p) =>
         p.IsOpenVpn &&
-        (p.OvpnConfig.Contains("opengw.net", StringComparison.OrdinalIgnoreCase) ||
-         p.OvpnConfig.Contains("VPNGate", StringComparison.OrdinalIgnoreCase) ||
-         p.OvpnConfig.Contains("SoftEther", StringComparison.OrdinalIgnoreCase));
+        (p.OvpnConfig.Contains("opengw", StringComparison.OrdinalIgnoreCase) ||
+         p.OvpnConfig.Contains("vpngate", StringComparison.OrdinalIgnoreCase) ||
+         p.OvpnConfig.Contains("softether", StringComparison.OrdinalIgnoreCase) ||
+         p.Endpoint.Contains("opengw.net", StringComparison.OrdinalIgnoreCase) ||
+         p.Name.Contains('·') ||
+         p.Name.StartsWith("server_", StringComparison.OrdinalIgnoreCase) ||
+         (p.Username == "vpn" && p.Password == "vpn"));
 
     private int PruneDeadPublicRelays(VpnProfile? preserve = null)
     {
