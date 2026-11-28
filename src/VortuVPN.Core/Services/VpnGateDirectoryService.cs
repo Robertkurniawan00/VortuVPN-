@@ -74,10 +74,7 @@ public static class VpnGateDirectoryService
                     profile.Password = "vpn";
                 }
                 profile.LastLatencyMs = null;
-                if (isTcp)
-                {
-                    parsed.Add((profile, score, mbps, true));
-                }
+                parsed.Add((profile, score, mbps, isTcp));
             }
             catch
             {
@@ -85,12 +82,11 @@ public static class VpnGateDirectoryService
             }
         }
 
-        // Probe top candidates per country concurrently via real TCP handshake so dead relays are skipped.
+        // Probe top candidates per country concurrently via real TCP/UDP handshake so dead relays are skipped.
         var probePool = new List<(VpnProfile Profile, long Score, double SpeedMbps, bool IsTcp)>();
         var perCountryPool = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         foreach (var item in parsed
-                     .OrderByDescending(c => c.IsTcp)
-                     .ThenByDescending(c => c.SpeedMbps)
+                     .OrderByDescending(c => c.SpeedMbps)
                      .ThenByDescending(c => c.Score))
         {
             string cKey = string.IsNullOrWhiteSpace(item.Profile.CountryCode) ? "globe" : item.Profile.CountryCode;
@@ -98,7 +94,7 @@ public static class VpnGateDirectoryService
             if (cnt >= 8) continue;
             perCountryPool[cKey] = cnt + 1;
             probePool.Add(item);
-            if (probePool.Count >= 64) break;
+            if (probePool.Count >= 72) break;
         }
 
         using var sem = new SemaphoreSlim(18, 18);
@@ -109,13 +105,18 @@ public static class VpnGateDirectoryService
             {
                 if (item.IsTcp)
                 {
-                    double? rtt = await ProbeOpenVpnTcpDaemonAsync(item.Profile.Endpoint, item.Profile.OvpnConfig, 1800, ct).ConfigureAwait(false);
+                    double? rtt = await ProbeOpenVpnTcpDaemonAsync(item.Profile.Endpoint, item.Profile.OvpnConfig, 2800, ct).ConfigureAwait(false);
                     if (!rtt.HasValue) return (Keep: false, Item: item);
                     item.Profile.LastLatencyMs = rtt.Value;
                     return (Keep: true, Item: item);
                 }
-
-                return (Keep: false, Item: item);
+                else
+                {
+                    double? rtt = await ProbeOpenVpnUdpDaemonAsync(item.Profile.Endpoint, 2200, ct).ConfigureAwait(false);
+                    if (!rtt.HasValue) return (Keep: false, Item: item);
+                    item.Profile.LastLatencyMs = rtt.Value;
+                    return (Keep: true, Item: item);
+                }
             }
             finally
             {
@@ -127,13 +128,13 @@ public static class VpnGateDirectoryService
         var perCountrySelected = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         foreach (var entry in verified
                      .Where(v => v.Keep)
-                     .OrderByDescending(v => v.Item.IsTcp)
-                     .ThenBy(v => v.Item.Profile.LastLatencyMs ?? double.MaxValue)
-                     .ThenByDescending(v => v.Item.SpeedMbps))
+                     .OrderBy(v => v.Item.Profile.LastLatencyMs ?? double.MaxValue)
+                     .ThenByDescending(v => v.Item.SpeedMbps)
+                     .ThenByDescending(v => v.Item.Score))
         {
             string cKey = string.IsNullOrWhiteSpace(entry.Item.Profile.CountryCode) ? "globe" : entry.Item.Profile.CountryCode;
             perCountrySelected.TryGetValue(cKey, out int cnt);
-            if (cnt >= 3) continue;
+            if (cnt >= 4) continue;
             perCountrySelected[cKey] = cnt + 1;
             selected.Add(entry.Item.Profile);
             if (selected.Count >= maxNodes) break;
@@ -145,16 +146,40 @@ public static class VpnGateDirectoryService
     public static async Task<double?> ProbeOpenVpnTcpDaemonAsync(
         string endpoint,
         string ovpnConfig = "",
-        int timeoutMs = 1800,
+        int timeoutMs = 2800,
         CancellationToken ct = default)
     {
-        if (!string.IsNullOrEmpty(ovpnConfig) &&
-            (ovpnConfig.Contains("tls-auth", StringComparison.OrdinalIgnoreCase) ||
-             ovpnConfig.Contains("tls-crypt", StringComparison.OrdinalIgnoreCase)))
+        var remotes = new List<string> { endpoint };
+        if (!string.IsNullOrEmpty(ovpnConfig))
         {
-            return await ProbeTcpEndpointAsync(endpoint, timeoutMs, ct).ConfigureAwait(false);
+            var parsedRemotes = OpenVpnConfigParser.ExtractRemotes(ovpnConfig);
+            foreach (var r in parsedRemotes)
+            {
+                if (!remotes.Contains(r, StringComparer.OrdinalIgnoreCase))
+                {
+                    remotes.Add(r);
+                }
+            }
         }
 
+        bool isTlsAuth = !string.IsNullOrEmpty(ovpnConfig) &&
+            (ovpnConfig.Contains("tls-auth", StringComparison.OrdinalIgnoreCase) ||
+             ovpnConfig.Contains("tls-crypt", StringComparison.OrdinalIgnoreCase));
+
+        foreach (var ep in remotes)
+        {
+            double? rtt = isTlsAuth
+                ? await ProbeTcpEndpointAsync(ep, timeoutMs, ct).ConfigureAwait(false)
+                : await ProbeSingleOpenVpnTcpDaemonAsync(ep, timeoutMs, ct).ConfigureAwait(false);
+
+            if (rtt.HasValue) return rtt;
+        }
+
+        return null;
+    }
+
+    private static async Task<double?> ProbeSingleOpenVpnTcpDaemonAsync(string endpoint, int timeoutMs, CancellationToken ct)
+    {
         int colon = endpoint.LastIndexOf(':');
         if (colon <= 0) return null;
         string host = endpoint[..colon].Trim('[', ']');
@@ -171,7 +196,7 @@ public static class VpnGateDirectoryService
             sw.Stop();
             double connectRttMs = Math.Max(1.0, Math.Round(sw.Elapsed.TotalMilliseconds, 0));
 
-            // Send OpenVPN TCP P_CONTROL_HARD_RESET_CLIENT_V2 (opcode 7 = 0x38) and verify server replies with SERVER_V2 (opcode 8).
+            // Send OpenVPN TCP P_CONTROL_HARD_RESET_CLIENT_V2 (opcode 7 = 0x38) and verify server replies with SERVER_V2 (opcode 8) or SERVER_V1 (opcode 1).
             // Filters out non-OpenVPN port 443 services (e.g. nginx/HTTPS) and stalled/dead OpenVPN daemons.
             byte[] frame = new byte[16];
             frame[0] = 0x00;
@@ -199,7 +224,7 @@ public static class VpnGateDirectoryService
             if (got <= 0) return null;
 
             int opcode = firstByte[0] >> 3;
-            return opcode == 8 ? connectRttMs : null; // P_CONTROL_HARD_RESET_SERVER_V2
+            return (opcode == 8 || opcode == 1) ? connectRttMs : null; // P_CONTROL_HARD_RESET_SERVER_V2 or V1
         }
         catch
         {
@@ -207,7 +232,7 @@ public static class VpnGateDirectoryService
         }
     }
 
-    public static async Task<double?> ProbeTcpEndpointAsync(string endpoint, int timeoutMs = 1200, CancellationToken ct = default)
+    public static async Task<double?> ProbeTcpEndpointAsync(string endpoint, int timeoutMs = 1500, CancellationToken ct = default)
     {
         int colon = endpoint.LastIndexOf(':');
         if (colon <= 0) return null;
@@ -230,7 +255,7 @@ public static class VpnGateDirectoryService
         }
     }
 
-    public static async Task<double?> ProbeOpenVpnUdpDaemonAsync(string endpoint, int timeoutMs = 1500, CancellationToken ct = default)
+    public static async Task<double?> ProbeOpenVpnUdpDaemonAsync(string endpoint, int timeoutMs = 2200, CancellationToken ct = default)
     {
         int colon = endpoint.LastIndexOf(':');
         if (colon <= 0) return null;
@@ -257,9 +282,13 @@ public static class VpnGateDirectoryService
             var res = await udp.ReceiveAsync(linked.Token).ConfigureAwait(false);
             sw.Stop();
 
-            if (res.Buffer.Length > 0 && (res.Buffer[0] >> 3) == 8) // P_CONTROL_HARD_RESET_SERVER_V2
+            if (res.Buffer.Length > 0)
             {
-                return Math.Max(1.0, Math.Round(sw.Elapsed.TotalMilliseconds, 0));
+                int opcode = res.Buffer[0] >> 3;
+                if (opcode == 8 || opcode == 1) // P_CONTROL_HARD_RESET_SERVER_V2 or V1
+                {
+                    return Math.Max(1.0, Math.Round(sw.Elapsed.TotalMilliseconds, 0));
+                }
             }
             return null;
         }

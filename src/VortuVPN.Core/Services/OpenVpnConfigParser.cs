@@ -100,6 +100,34 @@ public static class OpenVpnConfigParser
         return ovpnContent.Contains("proto tcp", StringComparison.OrdinalIgnoreCase);
     }
 
+    public static List<string> ExtractRemotes(string ovpnContent)
+    {
+        var list = new List<string>();
+        if (string.IsNullOrWhiteSpace(ovpnContent)) return list;
+        foreach (var rawLine in ovpnContent.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            var line = rawLine.Trim();
+            int hashIdx = line.IndexOf('#');
+            if (hashIdx >= 0) line = line[..hashIdx].Trim();
+            int semiIdx = line.IndexOf(';');
+            if (semiIdx >= 0) line = line[..semiIdx].Trim();
+            if (string.IsNullOrEmpty(line)) continue;
+
+            var parts = line.Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length >= 2 && parts[0].Equals("remote", StringComparison.OrdinalIgnoreCase))
+            {
+                string host = parts[1].Trim();
+                string port = parts.Length >= 3 ? parts[2].Trim() : "1194";
+                string endpoint = $"{host}:{port}";
+                if (!list.Contains(endpoint, StringComparer.OrdinalIgnoreCase))
+                {
+                    list.Add(endpoint);
+                }
+            }
+        }
+        return list;
+    }
+
     public static bool LooksLikeOpenVpn(string text)
     {
         if (string.IsNullOrWhiteSpace(text)) return false;

@@ -560,11 +560,33 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             {
                 Profiles.Remove(attemptedProfile);
                 _store.SaveAll(Profiles);
-                if (ReferenceEquals(SelectedProfile, attemptedProfile) || SelectedProfile is null)
-                {
-                    SelectedProfile = Profiles.FirstOrDefault();
-                }
+                var nextCandidate = Profiles.FirstOrDefault(p => p.LastLatencyMs.HasValue) ?? Profiles.FirstOrDefault();
+                SelectedProfile = nextCandidate;
                 AppendLog($"[health] Removed dead/rejected public relay '{attemptedProfile.Name}' ({attemptedProfile.Endpoint}).");
+
+                if (AutoReconnectEnabled && nextCandidate is not null)
+                {
+                    AppendLog($"[failover] Auto-failover switching to next verified relay '{nextCandidate.Name}'...");
+                    _ = Task.Run(async () =>
+                    {
+                        await Task.Delay(600).ConfigureAwait(false);
+                        if (!IsConnected && !IsConnecting && !_disposed)
+                        {
+                            var disp = System.Windows.Application.Current?.Dispatcher;
+                            if (disp is not null)
+                            {
+                                await disp.InvokeAsync(() =>
+                                {
+                                    if (ConnectToggleCommand.CanExecute(null))
+                                    {
+                                        ConnectToggleCommand.Execute(null);
+                                    }
+                                });
+                            }
+                        }
+                    });
+                    return;
+                }
             }
 
             TunnelState = "Error";
@@ -893,6 +915,10 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         {
             Profiles.Remove(dead);
         }
+        if (SelectedProfile is not null && !Profiles.Contains(SelectedProfile))
+        {
+            SelectedProfile = Profiles.FirstOrDefault(p => p.LastLatencyMs.HasValue) ?? Profiles.FirstOrDefault();
+        }
         return toRemove.Count;
     }
 
@@ -931,7 +957,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                     }
                     else
                     {
-                        SelectedProfile = Profiles.FirstOrDefault();
+                        SelectedProfile = Profiles.FirstOrDefault(p => p.LastLatencyMs.HasValue) ?? Profiles.FirstOrDefault();
                     }
                 }
                 _store.SaveAll(Profiles);
@@ -1041,13 +1067,13 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
             if (best is not null && !IsConnected && !IsConnecting)
             {
-                SelectedProfile = Profiles.FirstOrDefault(p => p.Id == best.Id) ?? Profiles.FirstOrDefault();
+                SelectedProfile = Profiles.FirstOrDefault(p => p.Id == best.Id) ?? Profiles.FirstOrDefault(p => p.LastLatencyMs.HasValue) ?? Profiles.FirstOrDefault();
                 AppendLog($"Fastest node selected: '{best.Name}' ({best.LatencyLabel}) -> {best.Endpoint}" +
                           (pruned > 0 ? $" ({pruned} dead relay removed)." : string.Empty));
             }
             else if (best is null)
             {
-                SelectedProfile = Profiles.FirstOrDefault();
+                SelectedProfile = Profiles.FirstOrDefault(p => p.LastLatencyMs.HasValue) ?? Profiles.FirstOrDefault();
                 AppendLog($"[warn] No reachable nodes responded ({pruned} dead relay removed). Try 'Fetch OpenVPN' or 'WARP'.");
             }
             else if (previousId is not null)

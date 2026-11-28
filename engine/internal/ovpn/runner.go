@@ -213,7 +213,7 @@ func SanitizeConfig(rawOvpn string, mgmtPort int, authFilePath string, hasLegacy
 	b.WriteString("block-ipv6\n")
 	b.WriteString("rcvbuf 4194304\n")
 	b.WriteString("sndbuf 4194304\n")
-	b.WriteString("connect-timeout 5\n")
+	b.WriteString("connect-timeout 10\n")
 	b.WriteString("connect-retry-max 1\n")
 	b.WriteString("resolv-retry 2\n")
 	b.WriteString(fmt.Sprintf("management 127.0.0.1 %d\n", mgmtPort))
@@ -290,7 +290,7 @@ func Start(rawOvpn, username, password string, dnsOverrides []string, bypassCIDR
 		errCh := make(chan error, len(remotes))
 		for _, ep := range remotes {
 			go func(target string) {
-				c, dialErr := net.DialTimeout("tcp", target, 3500*time.Millisecond)
+				c, dialErr := net.DialTimeout("tcp", target, 4500*time.Millisecond)
 				if dialErr == nil {
 					_ = c.Close()
 				}
@@ -423,7 +423,7 @@ func startAttempt(rawOvpn, username, password string, useUserPass bool, dnsOverr
 	cmd.Dir = ovpnDir
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000} // CREATE_NO_WINDOW
 	if hasLegacy {
-		cmd.Env = append(os.Environ(), "OPENSSL_MODULES="+filepath.Join(ovpnDir, "ssl", "modules"))
+		cmd.Env = append(os.Environ(), "OPENSSL_MODULES="+filepath.Clean(filepath.Join(ovpnDir, "ssl", "modules")))
 	}
 
 	stdoutPipe, _ := cmd.StdoutPipe()
@@ -564,10 +564,10 @@ func startAttempt(rawOvpn, username, password string, useUserPass bool, dnsOverr
 			msg = "openvpn disconnected during handshake"
 		}
 		return nil, fmt.Errorf("%s", msg)
-	case <-time.After(14 * time.Second):
+	case <-time.After(24 * time.Second):
 		curSt := r.Stats().State
 		_ = r.Stop()
-		return nil, fmt.Errorf("OpenVPN connection timed out after 14s (%s)", curSt)
+		return nil, fmt.Errorf("OpenVPN connection timed out after 24s (%s)", curSt)
 	}
 
 	st := r.Stats()

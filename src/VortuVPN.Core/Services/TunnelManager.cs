@@ -381,11 +381,11 @@ public sealed class TunnelManager : IAsyncDisposable
                     bool isTcpOvpn = OpenVpnConfigParser.IsTcp(p.OvpnConfig);
                     if (isTcpOvpn)
                     {
-                        p.LastLatencyMs = await VpnGateDirectoryService.ProbeOpenVpnTcpDaemonAsync(p.Endpoint, p.OvpnConfig, 1800, ct).ConfigureAwait(false);
+                        p.LastLatencyMs = await VpnGateDirectoryService.ProbeOpenVpnTcpDaemonAsync(p.Endpoint, p.OvpnConfig, 2800, ct).ConfigureAwait(false);
                     }
                     else
                     {
-                        p.LastLatencyMs = await VpnGateDirectoryService.ProbeOpenVpnUdpDaemonAsync(p.Endpoint, 1500, ct).ConfigureAwait(false);
+                        p.LastLatencyMs = await VpnGateDirectoryService.ProbeOpenVpnUdpDaemonAsync(p.Endpoint, 2200, ct).ConfigureAwait(false);
                     }
                     return p;
                 }
