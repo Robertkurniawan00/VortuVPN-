@@ -123,3 +123,61 @@ func TestDnsProxyBlocksMalwareAndForwardsCleanQueries(t *testing.T) {
 		t.Fatalf("expected NOERROR (RCODE 0) for clean domain, got RCODE=%d", rcode)
 	}
 }
+
+func TestDnsProxyFailsOverAcrossUpstreams(t *testing.T) {
+	// Closed/dead primary upstream socket (immediately closed so port refuses packets)
+	deadPC, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("deadPC ListenPacket: %v", err)
+	}
+	deadAddr := deadPC.LocalAddr().String()
+	_ = deadPC.Close()
+
+	// Healthy secondary mock upstream
+	livePC, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("livePC ListenPacket: %v", err)
+	}
+	defer livePC.Close()
+
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			n, addr, err := livePC.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			resp := make([]byte, n)
+			copy(resp, buf[:n])
+			resp[2] |= 0x80
+			resp[3] = 0x80
+			_, _ = livePC.WriteTo(resp, addr)
+		}
+	}()
+
+	bl := NewBlocklist()
+	dp, err := StartDnsProxyWithUpstreams("127.0.0.1:0", []string{deadAddr, livePC.LocalAddr().String()}, bl)
+	if err != nil {
+		t.Fatalf("StartDnsProxyWithUpstreams: %v", err)
+	}
+	defer dp.Close()
+
+	client, err := net.DialTimeout("udp", dp.Addr(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial DnsProxy: %v", err)
+	}
+	defer client.Close()
+	_ = client.SetDeadline(time.Now().Add(4 * time.Second))
+
+	if _, err := client.Write(buildDnsQuery(0x5566, "example.org")); err != nil {
+		t.Fatalf("write query: %v", err)
+	}
+	resp := make([]byte, 512)
+	n, err := client.Read(resp)
+	if err != nil || n < 12 {
+		t.Fatalf("expected failover reply from secondary upstream, got n=%d err=%v", n, err)
+	}
+	if binary.BigEndian.Uint16(resp[0:2]) != 0x5566 || (resp[3]&0x0F) != 0 {
+		t.Fatalf("unexpected failover DNS response header")
+	}
+}

@@ -12,11 +12,11 @@ import (
 // threat/tracker/telemetry domains immediately with NXDOMAIN and forwards clean
 // queries to the configured upstream DNS resolver.
 type DnsProxy struct {
-	pc       net.PacketConn
-	upstream string
-	bl       *Blocklist
-	sem      chan struct{}
-	closed   atomic.Bool
+	pc        net.PacketConn
+	upstreams []string
+	bl        *Blocklist
+	sem       chan struct{}
+	closed    atomic.Bool
 }
 
 func joinHostPortSafe(hostPort string, defaultPort string) string {
@@ -28,15 +28,35 @@ func joinHostPortSafe(hostPort string, defaultPort string) string {
 }
 
 func StartDnsProxy(listenAddr string, upstreamHostPort string, bl *Blocklist) (*DnsProxy, error) {
+	return StartDnsProxyWithUpstreams(listenAddr, []string{upstreamHostPort}, bl)
+}
+
+func StartDnsProxyWithUpstreams(listenAddr string, upstreamHostPorts []string, bl *Blocklist) (*DnsProxy, error) {
 	pc, err := net.ListenPacket("udp", listenAddr)
 	if err != nil {
 		return nil, err
 	}
+	seen := make(map[string]bool)
+	var upstreams []string
+	for _, raw := range upstreamHostPorts {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		hp := joinHostPortSafe(trimmed, "53")
+		if !seen[hp] {
+			seen[hp] = true
+			upstreams = append(upstreams, hp)
+		}
+	}
+	if len(upstreams) == 0 {
+		upstreams = []string{"1.1.1.1:53", "8.8.8.8:53"}
+	}
 	dp := &DnsProxy{
-		pc:       pc,
-		upstream: joinHostPortSafe(upstreamHostPort, "53"),
-		bl:       bl,
-		sem:      make(chan struct{}, 64),
+		pc:        pc,
+		upstreams: upstreams,
+		bl:        bl,
+		sem:       make(chan struct{}, 64),
 	}
 	go dp.serveLoop()
 	return dp, nil
@@ -94,26 +114,26 @@ func (dp *DnsProxy) handleQuery(pkt []byte, clientAddr net.Addr) {
 		return
 	}
 
-	conn, err := net.DialTimeout("udp", dp.upstream, 3*time.Second)
-	if err != nil {
-		_, _ = dp.pc.WriteTo(BuildServFailResponse(pkt, endOffset), clientAddr)
-		return
-	}
-	defer conn.Close()
-
-	_ = conn.SetDeadline(time.Now().Add(3500 * time.Millisecond))
-	if _, err := conn.Write(pkt); err != nil {
-		_, _ = dp.pc.WriteTo(BuildServFailResponse(pkt, endOffset), clientAddr)
-		return
-	}
-
 	respBuf := make([]byte, 4096)
-	rn, err := conn.Read(respBuf)
-	if err != nil || rn < 12 {
-		_, _ = dp.pc.WriteTo(BuildServFailResponse(pkt, endOffset), clientAddr)
-		return
+	for _, upstream := range dp.upstreams {
+		conn, err := net.DialTimeout("udp", upstream, 1500*time.Millisecond)
+		if err != nil {
+			continue
+		}
+		_ = conn.SetDeadline(time.Now().Add(1800 * time.Millisecond))
+		_, wErr := conn.Write(pkt)
+		if wErr == nil {
+			rn, rErr := conn.Read(respBuf)
+			if rErr == nil && rn >= 12 {
+				_ = conn.Close()
+				_, _ = dp.pc.WriteTo(respBuf[:rn], clientAddr)
+				return
+			}
+		}
+		_ = conn.Close()
 	}
-	_, _ = dp.pc.WriteTo(respBuf[:rn], clientAddr)
+
+	_, _ = dp.pc.WriteTo(BuildServFailResponse(pkt, endOffset), clientAddr)
 }
 
 // ParseFirstQuestionName parses the QNAME from DNS question #1 (offset 12) and returns

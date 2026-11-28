@@ -294,7 +294,7 @@ public sealed class TunnelManager : IAsyncDisposable
         {
             int fallbackPort = profile.IsOpenVpn ? 1194 : 51820;
             int port = ParsePort(profile.Endpoint, fallbackPort);
-            string proto = (profile.IsOpenVpn && profile.OvpnConfig.Contains("proto tcp", StringComparison.OrdinalIgnoreCase)) ? "TCP" : "UDP";
+            string proto = (profile.IsOpenVpn && OpenVpnConfigParser.IsTcp(profile.OvpnConfig)) ? "TCP" : "UDP";
             string effectiveCidr = string.IsNullOrWhiteSpace(status.TunnelIpv4) ? profile.AddressCidr : status.TunnelIpv4;
             await Win32Network.EnableFirewallFallbackAsync(status.EndpointResolvedIp, port, ToHostCidr(effectiveCidr), proto, ct).ConfigureAwait(false);
             _firewallFallbackArmed = true;

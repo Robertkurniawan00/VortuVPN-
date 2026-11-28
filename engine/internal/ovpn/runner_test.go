@@ -31,6 +31,7 @@ MIIB
 		"windows-driver wintun",
 		"providers legacy default",
 		"tls-cert-profile insecure",
+		"mssfix 1360",
 		"rcvbuf 4194304",
 		"sndbuf 4194304",
 		"block-outside-dns",
@@ -44,6 +45,14 @@ MIIB
 	}
 	if strings.Contains(out, "management-hold") {
 		t.Fatalf("management-hold must not be injected (causes OpenVPN 2.6 startup hold race):\n%s", out)
+	}
+
+	outLoopback := SanitizeConfig(sample, 17505, `C:\tmp\auth.txt`, true, []string{"127.0.0.53"})
+	if strings.Contains(outLoopback, "block-outside-dns") {
+		t.Fatalf("block-outside-dns must not be injected when loopback DNS shield (127.0.0.53) is active:\n%s", outLoopback)
+	}
+	if !strings.Contains(outLoopback, "dhcp-option DNS 127.0.0.53") {
+		t.Fatalf("expected loopback DNS override 127.0.0.53:\n%s", outLoopback)
 	}
 }
 

@@ -467,20 +467,30 @@ func (e *Engine) prepareDnsWithShieldLocked(dnsList []string) []string {
 	if e.shield == nil || !e.shield.IsEnabled() {
 		return dnsList
 	}
-	upstream := "1.1.1.1"
+	var upstreams []string
+	seen := make(map[string]bool)
 	for _, s := range dnsList {
-		if ip := net.ParseIP(strings.TrimSpace(s)); ip != nil && ip.To4() != nil {
-			upstream = ip.To4().String()
-			break
+		if ip := net.ParseIP(strings.TrimSpace(s)); ip != nil && ip.To4() != nil && !ip.IsLoopback() {
+			str := ip.To4().String()
+			if !seen[str] {
+				seen[str] = true
+				upstreams = append(upstreams, str)
+			}
 		}
 	}
-	dp, err := shield.StartDnsProxy("127.0.0.53:53", upstream, e.shield)
+	for _, fb := range []string{"1.1.1.1", "8.8.8.8", "1.0.0.1"} {
+		if !seen[fb] {
+			seen[fb] = true
+			upstreams = append(upstreams, fb)
+		}
+	}
+	dp, err := shield.StartDnsProxyWithUpstreams("127.0.0.53:53", upstreams, e.shield)
 	if err != nil {
-		log.Printf("DNS Threat Shield warning (using upstream %s directly): %v", upstream, err)
+		log.Printf("DNS Threat Shield warning (using upstream %v directly): %v", upstreams, err)
 		return dnsList
 	}
 	e.dnsProxy = dp
-	log.Printf("Local DNS Threat Shield active on %s -> upstream %s:53", dp.Addr(), upstream)
+	log.Printf("Local DNS Threat Shield active on %s -> upstreams %v", dp.Addr(), upstreams)
 	return []string{"127.0.0.53"}
 }
 

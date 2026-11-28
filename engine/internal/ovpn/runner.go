@@ -108,6 +108,7 @@ func SanitizeConfig(rawOvpn string, mgmtPort int, authFilePath string, hasLegacy
 	hasTap := false
 	hasDataCiphers := false
 	hasFallback := false
+	hasMssfix := false
 
 	blockedDirectives := map[string]bool{
 		"script-security":      true,
@@ -146,10 +147,13 @@ func SanitizeConfig(rawOvpn string, mgmtPort int, authFilePath string, hasLegacy
 	}
 
 	hasDnsOverride := false
+	usesLoopbackDns := false
 	for _, dns := range dnsOverrides {
 		if ip := net.ParseIP(strings.TrimSpace(dns)); ip != nil && ip.To4() != nil {
 			hasDnsOverride = true
-			break
+			if ip.IsLoopback() {
+				usesLoopbackDns = true
+			}
 		}
 	}
 
@@ -169,6 +173,8 @@ func SanitizeConfig(rawOvpn string, mgmtPort int, authFilePath string, hasLegacy
 				hasFallback = true
 			} else if dir == "data-ciphers" {
 				hasDataCiphers = true
+			} else if dir == "mssfix" || dir == "fragment" {
+				hasMssfix = true
 			}
 			if blockedDirectives[dir] {
 				continue
@@ -196,7 +202,14 @@ func SanitizeConfig(rawOvpn string, mgmtPort int, authFilePath string, hasLegacy
 	if !hasFallback {
 		b.WriteString("data-ciphers-fallback AES-128-CBC\n")
 	}
-	b.WriteString("block-outside-dns\n")
+	if !hasMssfix {
+		b.WriteString("mssfix 1360\n")
+	}
+	// OpenVPN's built-in block-outside-dns WFP sublayer blocks loopback port 53 (127.0.0.53),
+	// which breaks the local Threat & Ad Shield DNS proxy; VortuVPN WFP Kill-Switch enforces leak protection instead.
+	if !usesLoopbackDns {
+		b.WriteString("block-outside-dns\n")
+	}
 	b.WriteString("block-ipv6\n")
 	b.WriteString("rcvbuf 4194304\n")
 	b.WriteString("sndbuf 4194304\n")
@@ -274,16 +287,25 @@ var errAuthFailed = fmt.Errorf("Authentication failed: invalid credentials or ce
 // with the alternate auth mode (certificate-only vs guest vpn/vpn credentials).
 func Start(rawOvpn, username, password string, dnsOverrides []string, bypassCIDRs []string, onExit func()) (*Runner, error) {
 	if remotes, isTcp := extractTcpRemotes(rawOvpn); isTcp && len(remotes) > 0 {
+		errCh := make(chan error, len(remotes))
+		for _, ep := range remotes {
+			go func(target string) {
+				c, dialErr := net.DialTimeout("tcp", target, 3500*time.Millisecond)
+				if dialErr == nil {
+					_ = c.Close()
+				}
+				errCh <- dialErr
+			}(ep)
+		}
 		var reachable bool
 		var lastDialErr error
-		for _, ep := range remotes {
-			c, dialErr := net.DialTimeout("tcp", ep, 2500*time.Millisecond)
-			if dialErr == nil {
-				_ = c.Close()
+		for i := 0; i < len(remotes); i++ {
+			if dErr := <-errCh; dErr == nil {
 				reachable = true
 				break
+			} else {
+				lastDialErr = dErr
 			}
-			lastDialErr = dialErr
 		}
 		if !reachable {
 			return nil, fmt.Errorf("VPN server is unreachable (%v)", lastDialErr)
@@ -683,11 +705,16 @@ func FilterNonOverlappingBypassCIDRs(tunCIDR string, bypassCIDRs []string) []net
 func (r *Runner) applyBypassRoutesAndFindLuid(tunCIDR string, bypassCIDRs []string) {
 	tunIPStr := strings.Split(tunCIDR, "/")[0]
 	tunAddr, err := netip.ParseAddr(tunIPStr)
-	if err == nil && tunAddr.Is4() {
-		for attempt := 0; attempt < 8; attempt++ {
-			if ifaces, aErr := winipcfg.GetAdaptersAddresses(windows.AF_INET, winipcfg.GAAFlagIncludeAllInterfaces); aErr == nil {
-			findTunLoop:
-				for _, ifc := range ifaces {
+	hasTunAddr := err == nil && tunAddr.Is4()
+	for attempt := 0; attempt < 16; attempt++ {
+		if ifaces, aErr := winipcfg.GetAdaptersAddresses(windows.AF_INET, winipcfg.GAAFlagIncludeAllInterfaces); aErr == nil {
+			var nameFallback uint64
+		findTunLoop:
+			for _, ifc := range ifaces {
+				if strings.EqualFold(ifc.FriendlyName(), "VortuVPN-OVPN") {
+					nameFallback = uint64(ifc.LUID)
+				}
+				if hasTunAddr {
 					for ua := ifc.FirstUnicastAddress; ua != nil; ua = ua.Next {
 						ip, ok := netip.AddrFromSlice(ua.Address.IP())
 						if ok && ip == tunAddr {
@@ -699,10 +726,25 @@ func (r *Runner) applyBypassRoutesAndFindLuid(tunCIDR string, bypassCIDRs []stri
 					}
 				}
 			}
-			if r.TunLUID() != 0 {
-				break
+			if r.TunLUID() == 0 && nameFallback != 0 && attempt >= 4 {
+				r.mu.Lock()
+				r.tunLUID = nameFallback
+				r.mu.Unlock()
 			}
-			time.Sleep(150 * time.Millisecond)
+		}
+		if r.TunLUID() != 0 {
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+
+	if luid := r.TunLUID(); luid != 0 {
+		if ipif, mErr := winipcfg.LUID(luid).IPInterface(windows.AF_INET); mErr == nil {
+			ipif.RouterDiscoveryBehavior = winipcfg.RouterDiscoveryDisabled
+			ipif.DadTransmits = 0
+			ipif.UseAutomaticMetric = false
+			ipif.Metric = 0
+			_ = ipif.Set()
 		}
 	}
 
