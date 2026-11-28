@@ -364,7 +364,7 @@ public sealed class TunnelManager : IAsyncDisposable
             }
         }
 
-        using var sem = new SemaphoreSlim(4, 4);
+        using var sem = new SemaphoreSlim(8, 8);
         var tasks = list.Select(async p =>
         {
             await sem.WaitAsync(ct).ConfigureAwait(false);

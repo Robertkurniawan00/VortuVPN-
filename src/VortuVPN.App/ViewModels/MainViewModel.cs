@@ -482,6 +482,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         bool shouldDisconnect = IsConnected || IsConnecting;
         if (IsBusy && !shouldDisconnect) return;
         EnterBusy();
+        VpnProfile? attemptedProfile = null;
         try
         {
             if (shouldDisconnect)
@@ -512,9 +513,10 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                 _reconnectAttempts = 0;
                 _nextReconnectUtc = DateTime.MinValue;
                 _lastErrorText = string.Empty;
+                attemptedProfile = SelectedProfile;
                 TunnelState = "Connecting";
                 var st = await _tunnel.ConnectAsync(
-                    SelectedProfile,
+                    attemptedProfile,
                     KillSwitchEnabled,
                     ThreatShieldEnabled,
                     AppGuardEnabled ? _protection.BlockedApps : [],
@@ -526,16 +528,16 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                     return;
                 }
                 if (!string.IsNullOrWhiteSpace(st.Endpoint) &&
-                    !string.Equals(st.Endpoint, SelectedProfile.Endpoint, StringComparison.OrdinalIgnoreCase))
+                    !string.Equals(st.Endpoint, attemptedProfile.Endpoint, StringComparison.OrdinalIgnoreCase))
                 {
-                    SelectedProfile.Endpoint = st.Endpoint;
+                    attemptedProfile.Endpoint = st.Endpoint;
                     _store.SaveAll(Profiles);
                     AppendLog($"Auto-failover switched to verified WireGuard endpoint: {st.Endpoint}");
                 }
                 ApplyTunnelStatus(st);
                 CheckDnsResolvers();
                 _ = RefreshRoutesAsync();
-                StatusNotificationRequested?.Invoke("VortuVPN Connected", $"Active: {SelectedProfile.Name} ({SelectedProfile.Endpoint})");
+                StatusNotificationRequested?.Invoke("VortuVPN Connected", $"Active: {attemptedProfile.Name} ({attemptedProfile.Endpoint})");
                 _ = RefreshPublicIpAsync();
             }
         }
@@ -549,6 +551,22 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             _lastErrorText = ex is OperationCanceledException
                 ? "Connection timed out waiting for tunnel core response."
                 : ex.Message;
+
+            if (attemptedProfile is not null && IsPublicAutoRelay(attemptedProfile) &&
+                (_lastErrorText.Contains("unreachable", StringComparison.OrdinalIgnoreCase) ||
+                 _lastErrorText.Contains("timed out", StringComparison.OrdinalIgnoreCase) ||
+                 _lastErrorText.Contains("AUTH_FAILED", StringComparison.OrdinalIgnoreCase) ||
+                 _lastErrorText.Contains("Authentication failed", StringComparison.OrdinalIgnoreCase)))
+            {
+                Profiles.Remove(attemptedProfile);
+                _store.SaveAll(Profiles);
+                if (ReferenceEquals(SelectedProfile, attemptedProfile) || SelectedProfile is null)
+                {
+                    SelectedProfile = Profiles.FirstOrDefault();
+                }
+                AppendLog($"[health] Removed dead/rejected public relay '{attemptedProfile.Name}' ({attemptedProfile.Endpoint}).");
+            }
+
             TunnelState = "Error";
             OnPropertyChanged(nameof(HeroSubText));
             AppendLog($"[error] {_lastErrorText}");
@@ -862,10 +880,10 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
          p.OvpnConfig.Contains("VPNGate", StringComparison.OrdinalIgnoreCase) ||
          p.OvpnConfig.Contains("SoftEther", StringComparison.OrdinalIgnoreCase));
 
-    private int PruneDeadPublicRelays()
+    private int PruneDeadPublicRelays(VpnProfile? preserve = null)
     {
         var toRemove = Profiles
-            .Where(p => IsPublicAutoRelay(p) && !p.LastLatencyMs.HasValue && !ReferenceEquals(p, _tunnel.ActiveProfile))
+            .Where(p => IsPublicAutoRelay(p) && !p.LastLatencyMs.HasValue && !ReferenceEquals(p, _tunnel.ActiveProfile) && !ReferenceEquals(p, preserve))
             .ToList();
         foreach (var dead in toRemove)
         {
@@ -878,7 +896,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     {
         try
         {
-            await Task.Delay(1500, ct).ConfigureAwait(false);
+            await Task.Delay(500, ct).ConfigureAwait(false);
             if (_disposed || IsConnected || IsConnecting || IsBusy || Profiles.Count == 0) return;
 
             var snapshot = Profiles.ToList();
@@ -889,8 +907,9 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             if (disp is null) return;
             await disp.InvokeAsync(() =>
             {
-                if (_disposed || IsConnected || IsConnecting) return;
-                int pruned = PruneDeadPublicRelays();
+                if (_disposed) return;
+                bool activeAttempt = IsConnected || IsConnecting;
+                int pruned = PruneDeadPublicRelays(activeAttempt ? SelectedProfile : null);
                 var sorted = Profiles.OrderBy(x => x.LastLatencyMs ?? double.MaxValue).ToList();
                 for (int targetIdx = 0; targetIdx < sorted.Count; targetIdx++)
                 {
@@ -900,13 +919,16 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                         Profiles.Move(curIdx, targetIdx);
                     }
                 }
-                if (best is not null && Profiles.Contains(best))
+                if (!activeAttempt)
                 {
-                    SelectedProfile = best;
-                }
-                else
-                {
-                    SelectedProfile = Profiles.FirstOrDefault();
+                    if (best is not null && Profiles.Contains(best))
+                    {
+                        SelectedProfile = best;
+                    }
+                    else
+                    {
+                        SelectedProfile = Profiles.FirstOrDefault();
+                    }
                 }
                 _store.SaveAll(Profiles);
                 if (pruned > 0)

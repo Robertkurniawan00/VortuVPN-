@@ -142,6 +142,7 @@ func SanitizeConfig(rawOvpn string, mgmtPort int, authFilePath string, hasLegacy
 		"providers":            true,
 		"tls-cert-profile":     true,
 		"pull-filter":          true,
+		"connect-timeout":      true,
 	}
 
 	hasDnsOverride := false
@@ -199,6 +200,7 @@ func SanitizeConfig(rawOvpn string, mgmtPort int, authFilePath string, hasLegacy
 	b.WriteString("block-ipv6\n")
 	b.WriteString("rcvbuf 4194304\n")
 	b.WriteString("sndbuf 4194304\n")
+	b.WriteString("connect-timeout 6\n")
 	b.WriteString("connect-retry-max 2\n")
 	b.WriteString("resolv-retry 4\n")
 	b.WriteString(fmt.Sprintf("management 127.0.0.1 %d\n", mgmtPort))
@@ -232,12 +234,53 @@ func hasEmbeddedClientCert(rawOvpn string) bool {
 	return strings.Contains(lower, "<cert>") && strings.Contains(lower, "<key>")
 }
 
+func extractSingleTcpRemote(rawOvpn string) (string, bool) {
+	isTcp := false
+	var remotes []string
+	cleaned := strings.ReplaceAll(strings.ReplaceAll(rawOvpn, "\r\n", "\n"), "\r", "\n")
+	for _, l := range strings.Split(cleaned, "\n") {
+		tr := strings.TrimSpace(l)
+		if idx := strings.IndexAny(tr, "#;"); idx >= 0 {
+			tr = strings.TrimSpace(tr[:idx])
+		}
+		if tr == "" {
+			continue
+		}
+		fields := strings.Fields(tr)
+		if len(fields) == 0 {
+			continue
+		}
+		dir := strings.ToLower(fields[0])
+		if dir == "proto" && len(fields) >= 2 && strings.Contains(strings.ToLower(fields[1]), "tcp") {
+			isTcp = true
+		} else if dir == "remote" && len(fields) >= 2 {
+			port := "1194"
+			if len(fields) >= 3 {
+				port = fields[2]
+			}
+			remotes = append(remotes, net.JoinHostPort(fields[1], port))
+		}
+	}
+	if isTcp && len(remotes) == 1 {
+		return remotes[0], true
+	}
+	return "", false
+}
+
 var errAuthFailed = fmt.Errorf("Authentication failed: invalid credentials or certificate rejected by VPN server")
 
 // Start launches OpenVPN using Wintun, attaches to its management console, and waits until connected.
 // If authentication is rejected on a dual-capable VPNGate/SoftEther relay, it automatically retries once
 // with the alternate auth mode (certificate-only vs guest vpn/vpn credentials).
 func Start(rawOvpn, username, password string, dnsOverrides []string, bypassCIDRs []string, onExit func()) (*Runner, error) {
+	if ep, ok := extractSingleTcpRemote(rawOvpn); ok {
+		c, dialErr := net.DialTimeout("tcp", ep, 3500*time.Millisecond)
+		if dialErr != nil {
+			return nil, fmt.Errorf("VPN server %s is unreachable (%v)", ep, dialErr)
+		}
+		_ = c.Close()
+	}
+
 	cleanUser := strings.NewReplacer("\r", "", "\n", "").Replace(strings.TrimSpace(username))
 	cleanPass := strings.NewReplacer("\r", "", "\n", "").Replace(password)
 
