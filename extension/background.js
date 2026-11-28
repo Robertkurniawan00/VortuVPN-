@@ -87,11 +87,11 @@ function buildPacScript(server, bypassLan, bypassDomains) {
   const port = parseInt(server.port, 10) || 10808;
   const scheme = (server.scheme || "socks5").toLowerCase();
 
-  let proxyDirective = `SOCKS5 ${host}:${port}; SOCKS ${host}:${port}; DIRECT`;
+  let proxyDirective = `SOCKS5 ${host}:${port}; SOCKS ${host}:${port}`;
   if (scheme === "http") {
-    proxyDirective = `PROXY ${host}:${port}; DIRECT`;
+    proxyDirective = `PROXY ${host}:${port}`;
   } else if (scheme === "https") {
-    proxyDirective = `HTTPS ${host}:${port}; DIRECT`;
+    proxyDirective = `HTTPS ${host}:${port}`;
   }
 
   const sanitizedDomains = (Array.isArray(bypassDomains) ? bypassDomains : [])
@@ -106,7 +106,10 @@ function FindProxyForURL(url, host) {
     return "DIRECT";
   }
   ${bypassLan ? `
-  if (isPlainHostName(h) || shExpMatch(h, "*.local")) {
+  if (isPlainHostName(h) || shExpMatch(h, "*.local") ||
+      h.indexOf("fe80:") === 0 || h.indexOf("[fe80:") === 0 ||
+      h.indexOf("fc") === 0 || h.indexOf("[fc") === 0 ||
+      h.indexOf("fd") === 0 || h.indexOf("[fd") === 0) {
     return "DIRECT";
   }
   // Only test IP subnets for literal IPv4 hosts so PAC never invokes local DNS resolution for domains
@@ -144,7 +147,7 @@ function setProxyConfigAsync(value) {
   });
 }
 
-async function applyProxySettings(state, coreBypassDomains = []) {
+async function applyProxySettings(state, coreStatus) {
   if (!state.connected) {
     await setProxyConfigAsync({ mode: "direct" });
     chrome.action.setBadgeText({ text: "" });
@@ -152,7 +155,20 @@ async function applyProxySettings(state, coreBypassDomains = []) {
     return true;
   }
 
+  const isDesktopPreset = state.selectedServer !== "custom";
+  if (isDesktopPreset && !coreStatus) {
+    // Prevent dead-socket browser hang when Desktop Core (vortuvpn-core.exe) is offline
+    await setProxyConfigAsync({ mode: "direct" });
+    chrome.action.setBadgeText({ text: "OFF" });
+    chrome.action.setBadgeBackgroundColor({ color: "#F59E0B" });
+    chrome.action.setTitle({ title: "VortuVPN Core Offline — Proxy Paused" });
+    return false;
+  }
+
   let server = PRESET_SERVERS[state.selectedServer] || PRESET_SERVERS.desktop_socks5;
+  if (isDesktopPreset && coreStatus && coreStatus.proxy_port > 0) {
+    server = { ...server, port: coreStatus.proxy_port };
+  }
   if (state.selectedServer === "custom" && state.customProxy) {
     const clean = normalizeCustomProxy(state.customProxy);
     server = {
@@ -163,10 +179,11 @@ async function applyProxySettings(state, coreBypassDomains = []) {
     };
   }
 
+  const coreBypassDomains = coreStatus && Array.isArray(coreStatus.bypass_domains) ? coreStatus.bypass_domains : [];
   const combinedBypass = Array.from(new Set([
     ...(state.bypassDomains || []),
     ...(state.streamBypass ? STREAMING_DOMAINS : []),
-    ...(Array.isArray(coreBypassDomains) ? coreBypassDomains : [])
+    ...coreBypassDomains
   ]));
 
   const pacSource = buildPacScript(server, !!state.bypassLan, combinedBypass);
@@ -241,9 +258,8 @@ async function applyPrivacySettings(state, pushShieldToCore = false) {
 
 async function syncAllWithCore(state, pushShieldToCore = false) {
   const coreStatus = await fetchCoreStatus();
-  const coreBypass = coreStatus && Array.isArray(coreStatus.bypass_domains) ? coreStatus.bypass_domains : [];
-  await applyProxySettings(state, coreBypass);
-  await applyPrivacySettings(state, pushShieldToCore);
+  const proxyActive = await applyProxySettings(state, coreStatus);
+  await applyPrivacySettings({ ...state, connected: state.connected && proxyActive }, pushShieldToCore);
   return coreStatus;
 }
 
@@ -253,13 +269,28 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
       const state = await getState();
 
       if (request.type === "GET_STATE") {
-        const coreStatus = await fetchCoreStatus();
+        const coreStatus = await syncAllWithCore(state);
         sendResponse({ success: true, state, presetServers: PRESET_SERVERS, coreStatus });
         return;
       }
 
       if (request.type === "TOGGLE_CONNECT") {
-        state.connected = !state.connected;
+        const nextConnected = !state.connected;
+        if (nextConnected && state.selectedServer !== "custom") {
+          const preCheck = await fetchCoreStatus();
+          if (!preCheck) {
+            state.connected = false;
+            await saveState({ connected: false });
+            await syncAllWithCore(state);
+            sendResponse({
+              success: false,
+              error: "Desktop Core offline. Open VortuVPN.exe first (or pick Custom Proxy).",
+              coreStatus: null
+            });
+            return;
+          }
+        }
+        state.connected = nextConnected;
         await saveState({ connected: state.connected });
         const coreStatus = await syncAllWithCore(state);
         sendResponse({ success: true, connected: state.connected, coreStatus });

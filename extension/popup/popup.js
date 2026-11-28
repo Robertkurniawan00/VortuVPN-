@@ -31,11 +31,28 @@ document.addEventListener("DOMContentLoaded", async () => {
   let activeDomain = "";
   let cachedBypassDomains = [];
 
-  function sendMsg(payload, onSuccess) {
+  function sendMsg(payload, onSuccess, onError) {
     chrome.runtime.sendMessage(payload, (resp) => {
-      if (chrome.runtime.lastError || !resp || !resp.success) return;
+      if (chrome.runtime.lastError) {
+        if (onError) onError(chrome.runtime.lastError.message);
+        return;
+      }
+      if (!resp || !resp.success) {
+        if (onError) onError((resp && resp.error) || "Action failed");
+        return;
+      }
       if (onSuccess) onSuccess(resp);
     });
+  }
+
+  async function fetchWithTimeout(url, opts = {}, timeoutMs = 3000) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetch(url, { ...opts, signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   function formatSpeedMbps(bps) {
@@ -84,18 +101,32 @@ document.addEventListener("DOMContentLoaded", async () => {
     cachedBypassDomains = Array.isArray(state.bypassDomains) ? state.bypassDomains : [];
 
     if (state.connected) {
-      btnToggleConnect.classList.add("connected");
-      statusBadge.textContent = "On";
-      statusBadge.className = "status-badge connected";
-      headline.textContent = "Protected";
-      headline.style.color = "#2DD4BF";
-
-      if (state.selectedServer === "custom" && state.customProxy) {
-        const sc = (state.customProxy.scheme || "socks5").toUpperCase();
-        subtext.textContent = `${sc} ${state.customProxy.host || "127.0.0.1"}:${state.customProxy.port || 10808}`;
+      const isDesktopPreset = state.selectedServer !== "custom";
+      if (isDesktopPreset && !coreStatus) {
+        btnToggleConnect.classList.remove("connected");
+        statusBadge.textContent = "Wait";
+        statusBadge.className = "status-badge disconnected";
+        headline.textContent = "Proxy Paused";
+        headline.style.color = "#F59E0B";
+        subtext.textContent = "Desktop Core offline — open VortuVPN.exe";
       } else {
-        const s = presetServers && presetServers[state.selectedServer];
-        subtext.textContent = s ? s.name : "Proxy active";
+        btnToggleConnect.classList.add("connected");
+        statusBadge.textContent = "On";
+        statusBadge.className = "status-badge connected";
+        headline.style.color = "#2DD4BF";
+
+        if (!isDesktopPreset && state.customProxy) {
+          headline.textContent = "Protected";
+          const sc = (state.customProxy.scheme || "socks5").toUpperCase();
+          subtext.textContent = `${sc} ${state.customProxy.host || "127.0.0.1"}:${state.customProxy.port || 10808}`;
+        } else if (coreStatus && coreStatus.state === "Connected") {
+          headline.textContent = "Protected · VPN";
+          subtext.textContent = coreStatus.profile_name || "VPN Tunnel Active";
+        } else {
+          headline.textContent = "Shield Proxy On";
+          const port = (coreStatus && coreStatus.proxy_port) || 10808;
+          subtext.textContent = `Local proxy :${port} · L3 VPN Off`;
+        }
       }
     } else {
       btnToggleConnect.classList.remove("connected");
@@ -150,51 +181,80 @@ document.addEventListener("DOMContentLoaded", async () => {
       "id", "sg", "jp", "us", "de", "nl", "fr", "gb", "au", "hk", "kr", "ca",
       "ru", "th", "in", "vn", "tw", "my", "pl", "ro", "br", "ch", "se", "fi", "tr", "ua"
     ]);
+    const applyIp = (ip, locCode, extraTag = "") => {
+      txtPublicIP.textContent = (ip || "Unknown") + extraTag;
+      if (imgFlag) {
+        const loc = (locCode || "globe").toLowerCase();
+        imgFlag.src = supportedFlags.has(loc) ? `../flags/${loc}.png` : "../flags/globe.png";
+      }
+    };
+
     try {
-      const res = await fetch("https://1.1.1.1/cdn-cgi/trace", { cache: "no-store" });
+      const res = await fetchWithTimeout("https://1.1.1.1/cdn-cgi/trace", { cache: "no-store" }, 2500);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const text = await res.text();
       const match = text.match(/^ip=(.+)$/m);
       const locMatch = text.match(/^loc=(.+)$/m);
       const warpMatch = text.match(/^warp=(.+)$/m);
-      const ip = match ? match[1].trim() : "Unknown";
-      const loc = locMatch ? locMatch[1].trim().toLowerCase() : "globe";
-      const warpTag = warpMatch && warpMatch[1].trim() === "on" ? " (WARP)" : "";
-      txtPublicIP.textContent = ip + warpTag;
-      if (imgFlag) {
-        imgFlag.src = supportedFlags.has(loc) ? `../flags/${loc}.png` : "../flags/globe.png";
+      if (match) {
+        const warpTag = warpMatch && warpMatch[1].trim() === "on" ? " (WARP)" : "";
+        applyIp(match[1].trim(), locMatch ? locMatch[1].trim() : "globe", warpTag);
+        return;
       }
     } catch {
-      txtPublicIP.textContent = "Direct / Hidden";
-      if (imgFlag) imgFlag.src = "../flags/globe.png";
+      // Fallback if Cloudflare 1.1.1.1 is blocked or throttled on ISP
     }
-  }
 
-  async function measurePing() {
-    txtPing.textContent = "...";
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 1500);
     try {
-      const bridgeRes = await fetch("http://127.0.0.1:10809/api/probe?host=1.1.1.1", {
-        cache: "no-store",
-        signal: controller.signal
-      });
-      if (bridgeRes.ok) {
-        const probe = await bridgeRes.json();
-        if (probe && probe.reachable) {
-          txtPing.textContent = `${probe.latency_ms.toFixed(1)} ms`;
+      const res2 = await fetchWithTimeout("http://ip-api.com/json/?fields=query,countryCode", { cache: "no-store" }, 3000);
+      if (res2.ok) {
+        const data = await res2.json();
+        if (data && data.query) {
+          applyIp(data.query, data.countryCode || "globe");
           return;
         }
       }
     } catch {
-      // Fallback to browser timing if Core HTTP bridge isn't running
-    } finally {
-      clearTimeout(timer);
+      // Fallback to ipify
+    }
+
+    try {
+      const res3 = await fetchWithTimeout("https://api.ipify.org?format=json", { cache: "no-store" }, 3000);
+      if (res3.ok) {
+        const data = await res3.json();
+        if (data && data.ip) {
+          applyIp(data.ip, "globe");
+          return;
+        }
+      }
+    } catch {
+      // Offline or blocked
+    }
+
+    txtPublicIP.textContent = "Direct / Offline";
+    if (imgFlag) imgFlag.src = "../flags/globe.png";
+  }
+
+  async function measurePing() {
+    txtPing.textContent = "...";
+    for (const host of ["8.8.8.8", "1.1.1.1"]) {
+      try {
+        const bridgeRes = await fetchWithTimeout(`http://127.0.0.1:10809/api/probe?host=${host}`, { cache: "no-store" }, 3000);
+        if (bridgeRes.ok) {
+          const probe = await bridgeRes.json();
+          if (probe && probe.reachable) {
+            txtPing.textContent = `${probe.latency_ms.toFixed(1)} ms`;
+            return;
+          }
+        }
+      } catch {
+        // Try next probe host or browser fallback
+      }
     }
 
     const start = performance.now();
     try {
-      await fetch("https://www.cloudflare.com/cdn-cgi/trace", { mode: "no-cors", cache: "no-store" });
+      await fetchWithTimeout("https://www.gstatic.com/generate_204", { mode: "no-cors", cache: "no-store" }, 3000);
       txtPing.textContent = `${Math.round(performance.now() - start)} ms`;
     } catch {
       txtPing.textContent = "-- ms";
@@ -204,16 +264,31 @@ document.addEventListener("DOMContentLoaded", async () => {
   fetchPublicIP();
   measurePing();
 
-  btnToggleConnect.addEventListener("click", () => {
-    sendMsg({ type: "TOGGLE_CONNECT" }, () => {
-      sendMsg({ type: "GET_STATE" }, (sResp) => {
-        syncUI(sResp.state, sResp.presetServers, sResp.coreStatus);
-        setTimeout(() => {
-          fetchPublicIP();
-          measurePing();
-        }, 400);
-      });
+  const pollTimer = setInterval(() => {
+    sendMsg({ type: "GET_STATE" }, (sResp) => {
+      syncUI(sResp.state, sResp.presetServers, sResp.coreStatus);
     });
+  }, 2000);
+  window.addEventListener("unload", () => clearInterval(pollTimer));
+
+  btnToggleConnect.addEventListener("click", () => {
+    sendMsg(
+      { type: "TOGGLE_CONNECT" },
+      () => {
+        sendMsg({ type: "GET_STATE" }, (sResp) => {
+          syncUI(sResp.state, sResp.presetServers, sResp.coreStatus);
+          setTimeout(() => {
+            fetchPublicIP();
+            measurePing();
+          }, 400);
+        });
+      },
+      (errMsg) => {
+        headline.textContent = "Core Offline";
+        headline.style.color = "#F59E0B";
+        subtext.textContent = errMsg;
+      }
+    );
   });
 
   serverSelect.addEventListener("change", () => {
@@ -278,6 +353,9 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
 
   btnRefreshPing.addEventListener("click", () => {
+    sendMsg({ type: "GET_STATE" }, (sResp) => {
+      syncUI(sResp.state, sResp.presetServers, sResp.coreStatus);
+    });
     measurePing();
     fetchPublicIP();
   });

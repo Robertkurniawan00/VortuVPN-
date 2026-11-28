@@ -196,16 +196,12 @@ func (p *LocalProxy) handleSocks5(client net.Conn, br *bufio.Reader) {
 		return
 	}
 
-	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	upstream, err := dialer.Dial("tcp", target)
+	upstream, err := dialUpstream(target)
 	if err != nil {
 		_, _ = client.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
 	}
 	defer upstream.Close()
-	if tc, ok := upstream.(*net.TCPConn); ok {
-		_ = tc.SetNoDelay(true)
-	}
 
 	// Success reply
 	if _, err := client.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
@@ -213,6 +209,29 @@ func (p *LocalProxy) handleSocks5(client net.Conn, br *bufio.Reader) {
 	}
 
 	p.relay(&bufferedConn{Conn: client, r: br}, upstream)
+}
+
+func dialUpstream(target string) (net.Conn, error) {
+	dialer := &net.Dialer{
+		Timeout:       10 * time.Second,
+		KeepAlive:     30 * time.Second,
+		FallbackDelay: 100 * time.Millisecond,
+	}
+	conn, err := dialer.Dial("tcp", target)
+	if err != nil {
+		// Retry IPv4 explicitly in case IPv6 is blocked on tunnel-only interfaces
+		if conn4, err4 := dialer.Dial("tcp4", target); err4 == nil {
+			conn = conn4
+			err = nil
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+	}
+	return conn, nil
 }
 
 func (p *LocalProxy) handleHTTP(client net.Conn, br *bufio.Reader) {
@@ -228,16 +247,12 @@ func (p *LocalProxy) handleHTTP(client net.Conn, br *bufio.Reader) {
 			_, _ = client.Write([]byte("HTTP/1.1 403 Forbidden\r\nX-VortuVPN-Shield: blocked\r\n\r\n"))
 			return
 		}
-		dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-		upstream, err := dialer.Dial("tcp", target)
+		upstream, err := dialUpstream(target)
 		if err != nil {
 			_, _ = client.Write([]byte("HTTP/1.1 502 Bad Gateway\r\n\r\n"))
 			return
 		}
 		defer upstream.Close()
-		if tc, ok := upstream.(*net.TCPConn); ok {
-			_ = tc.SetNoDelay(true)
-		}
 		if _, err := client.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
 			return
 		}
@@ -259,16 +274,12 @@ func (p *LocalProxy) handleHTTP(client net.Conn, br *bufio.Reader) {
 		return
 	}
 
-	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	upstream, err := dialer.Dial("tcp", target)
+	upstream, err := dialUpstream(target)
 	if err != nil {
 		_, _ = client.Write([]byte("HTTP/1.1 502 Bad Gateway\r\n\r\n"))
 		return
 	}
 	defer upstream.Close()
-	if tc, ok := upstream.(*net.TCPConn); ok {
-		_ = tc.SetNoDelay(true)
-	}
 
 	req.RequestURI = ""
 	req.Header.Del("Proxy-Connection")
@@ -356,7 +367,12 @@ func (p *LocalProxy) relay(client net.Conn, upstream net.Conn) {
 		defer wg.Done()
 		bufPtr := p.bufPool.Get().(*[]byte)
 		defer p.bufPool.Put(bufPtr)
-		_, _ = io.CopyBuffer(atomicWriter{w: dst, counter: counter}, src, *bufPtr)
+		_, err := io.CopyBuffer(atomicWriter{w: dst, counter: counter}, src, *bufPtr)
+		if err != nil {
+			_ = dst.Close()
+			_ = src.Close()
+			return
+		}
 		if tc, ok := dst.(interface{ CloseWrite() error }); ok {
 			_ = tc.CloseWrite()
 		}
