@@ -476,6 +476,8 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     public string DiscoveryQuery { get => _discoveryQuery; set => SetProperty(ref _discoveryQuery, value); }
     public string DiscoveryStatusText { get => _discoveryStatusText; set => SetProperty(ref _discoveryStatusText, value); }
 
+    private int _connectFailoverHops;
+
     public Task ToggleConnectAsync() => ToggleConnectCoreAsync();
 
     private async Task ToggleConnectCoreAsync()
@@ -488,6 +490,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         {
             if (shouldDisconnect)
             {
+                _connectFailoverHops = 0;
                 _connectAttemptCts?.Cancel();
                 _reconnectAttempts = 0;
                 _nextReconnectUtc = DateTime.MinValue;
@@ -502,6 +505,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             {
                 if (SelectedProfile is null)
                 {
+                    _connectFailoverHops = 0;
                     AppendLog("[warn] No VPN profile selected. Provision Cloudflare WARP or import a .conf first.");
                     return;
                 }
@@ -516,6 +520,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                 _lastErrorText = string.Empty;
                 attemptedProfile = SelectedProfile;
                 TunnelState = "Connecting";
+                WarpBadge = "Connecting...";
                 var st = await _tunnel.ConnectAsync(
                     attemptedProfile,
                     KillSwitchEnabled,
@@ -528,6 +533,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                 {
                     return;
                 }
+                _connectFailoverHops = 0;
                 if (!string.IsNullOrWhiteSpace(st.Endpoint) &&
                     !string.Equals(st.Endpoint, attemptedProfile.Endpoint, StringComparison.OrdinalIgnoreCase))
                 {
@@ -565,9 +571,10 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                 SelectedProfile = nextCandidate;
                 AppendLog($"[health] Removed dead/rejected public relay '{attemptedProfile.Name}' ({attemptedProfile.Endpoint}).");
 
-                if (AutoReconnectEnabled && nextCandidate is not null)
+                if (AutoReconnectEnabled && nextCandidate is not null && _connectFailoverHops < 2)
                 {
-                    AppendLog($"[failover] Auto-failover switching to next verified relay '{nextCandidate.Name}'...");
+                    _connectFailoverHops++;
+                    AppendLog($"[failover] Auto-failover attempt #{_connectFailoverHops} switching to '{nextCandidate.Name}'...");
                     _ = Task.Run(async () =>
                     {
                         await Task.Delay(600).ConfigureAwait(false);
@@ -590,7 +597,9 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                 }
             }
 
+            _connectFailoverHops = 0;
             TunnelState = "Error";
+            WarpBadge = "Direct ISP";
             OnPropertyChanged(nameof(HeroSubText));
             AppendLog($"[error] {_lastErrorText}");
         }
@@ -800,6 +809,8 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private void ResetDisconnectedUi()
     {
         TunnelState = "Disconnected";
+        WarpBadge = "Direct ISP";
+        RttText = "- ms";
         AdapterInfo = "Wintun Layer-3 (Standby)";
         RxRateText = "0.00 Mbps";
         TxRateText = "0.00 Mbps";
@@ -1647,17 +1658,23 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
     private void ApplyTunnelStatus(TunnelStatus st)
     {
-        if (!string.IsNullOrWhiteSpace(st.LastError))
+        bool suppressStaleState = IsBusy && IsConnecting &&
+            (string.Equals(st.State, "Disconnected", StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(st.State, "Error", StringComparison.OrdinalIgnoreCase));
+        if (!suppressStaleState)
         {
-            _lastErrorText = st.LastError;
+            if (!string.IsNullOrWhiteSpace(st.LastError))
+            {
+                _lastErrorText = st.LastError;
+            }
+            else if (string.Equals(st.State, "Connected", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(st.State, "Disconnected", StringComparison.OrdinalIgnoreCase))
+            {
+                _lastErrorText = string.Empty;
+            }
+            TunnelState = st.State;
+            OnPropertyChanged(nameof(HeroSubText));
         }
-        else if (string.Equals(st.State, "Connected", StringComparison.OrdinalIgnoreCase) ||
-                 string.Equals(st.State, "Disconnected", StringComparison.OrdinalIgnoreCase))
-        {
-            _lastErrorText = string.Empty;
-        }
-        TunnelState = st.State;
-        OnPropertyChanged(nameof(HeroSubText));
         if (st.RunningAsService)
         {
             ServiceStatusText = "Service: Active (Zero-UAC)";

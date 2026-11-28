@@ -4,6 +4,7 @@ package ovpn
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"log"
 	"net"
@@ -286,11 +287,24 @@ var errAuthFailed = fmt.Errorf("Authentication failed: invalid credentials or ce
 // If authentication is rejected on a dual-capable VPNGate/SoftEther relay, it automatically retries once
 // with the alternate auth mode (certificate-only vs guest vpn/vpn credentials).
 func Start(rawOvpn, username, password string, dnsOverrides []string, bypassCIDRs []string, onExit func()) (*Runner, error) {
+	return StartWithContext(context.Background(), rawOvpn, username, password, dnsOverrides, bypassCIDRs, onExit)
+}
+
+// StartWithContext behaves like Start but aborts immediately when ctx is cancelled.
+func StartWithContext(ctx context.Context, rawOvpn, username, password string, dnsOverrides []string, bypassCIDRs []string, onExit func()) (*Runner, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("connection cancelled")
+	}
+
 	if remotes, isTcp := extractTcpRemotes(rawOvpn); isTcp && len(remotes) > 0 {
 		errCh := make(chan error, len(remotes))
+		dialer := net.Dialer{Timeout: 4500 * time.Millisecond}
 		for _, ep := range remotes {
 			go func(target string) {
-				c, dialErr := net.DialTimeout("tcp", target, 4500*time.Millisecond)
+				c, dialErr := dialer.DialContext(ctx, "tcp", target)
 				if dialErr == nil {
 					_ = c.Close()
 				}
@@ -300,13 +314,18 @@ func Start(rawOvpn, username, password string, dnsOverrides []string, bypassCIDR
 		var reachable bool
 		var lastDialErr error
 		for i := 0; i < len(remotes); i++ {
-			if dErr := <-errCh; dErr == nil {
-				reachable = true
-				break
-			} else {
+			select {
+			case <-ctx.Done():
+				return nil, fmt.Errorf("connection cancelled")
+			case dErr := <-errCh:
+				if dErr == nil {
+					reachable = true
+					goto preflightDone
+				}
 				lastDialErr = dErr
 			}
 		}
+	preflightDone:
 		if !reachable {
 			return nil, fmt.Errorf("VPN server is unreachable (%v)", lastDialErr)
 		}
@@ -318,9 +337,12 @@ func Start(rawOvpn, username, password string, dnsOverrides []string, bypassCIDR
 	customCreds := cleanUser != "" && !strings.EqualFold(cleanUser, "vpn")
 	useUserPass := HasActiveAuthUserPass(rawOvpn) || cleanUser != "" || strings.TrimSpace(cleanPass) != ""
 
-	r, err := startAttempt(rawOvpn, cleanUser, cleanPass, useUserPass, dnsOverrides, bypassCIDRs, onExit)
+	r, err := startAttempt(ctx, rawOvpn, cleanUser, cleanPass, useUserPass, dnsOverrides, bypassCIDRs, onExit)
 	if err == nil {
 		return r, nil
+	}
+	if ctx.Err() != nil {
+		return nil, err
 	}
 
 	// Automatic auth-mode fallback for SoftEther / VPNGate relays whose server setting
@@ -330,12 +352,16 @@ func Start(rawOvpn, username, password string, dnsOverrides []string, bypassCIDR
 		altUseUserPass := !useUserPass
 		if altUseUserPass || hasEmbeddedClientCert(rawOvpn) {
 			log.Printf("[ovpn] primary auth mode (userpass=%v) rejected; retrying alternate mode (userpass=%v)...", useUserPass, altUseUserPass)
-			time.Sleep(1200 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				return nil, fmt.Errorf("connection cancelled")
+			case <-time.After(1200 * time.Millisecond):
+			}
 			altUser, altPass := "", ""
 			if altUseUserPass {
 				altUser, altPass = "vpn", "vpn"
 			}
-			if r2, err2 := startAttempt(rawOvpn, altUser, altPass, altUseUserPass, dnsOverrides, bypassCIDRs, onExit); err2 == nil {
+			if r2, err2 := startAttempt(ctx, rawOvpn, altUser, altPass, altUseUserPass, dnsOverrides, bypassCIDRs, onExit); err2 == nil {
 				return r2, nil
 			} else {
 				return nil, err2
@@ -345,7 +371,7 @@ func Start(rawOvpn, username, password string, dnsOverrides []string, bypassCIDR
 	return nil, err
 }
 
-func startAttempt(rawOvpn, username, password string, useUserPass bool, dnsOverrides []string, bypassCIDRs []string, onExit func()) (*Runner, error) {
+func startAttempt(ctx context.Context, rawOvpn, username, password string, useUserPass bool, dnsOverrides []string, bypassCIDRs []string, onExit func()) (*Runner, error) {
 	ovpnExe, err := FindOpenVpnBinary()
 	if err != nil {
 		return nil, err
@@ -523,6 +549,9 @@ func startAttempt(rawOvpn, username, password string, useUserPass bool, dnsOverr
 	mgmtAddr := fmt.Sprintf("127.0.0.1:%d", mgmtPort)
 	for i := 0; i < 30; i++ {
 		select {
+		case <-ctx.Done():
+			_ = r.Stop()
+			return nil, fmt.Errorf("connection cancelled")
 		case <-r.doneCh:
 			_ = r.Stop()
 			return nil, fmt.Errorf("openvpn terminated early: %s", r.Stats().LastError)
@@ -533,7 +562,12 @@ func startAttempt(rawOvpn, username, password string, useUserPass bool, dnsOverr
 			mgmtConn = c
 			break
 		}
-		time.Sleep(150 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			_ = r.Stop()
+			return nil, fmt.Errorf("connection cancelled")
+		case <-time.After(150 * time.Millisecond):
+		}
 	}
 	if mgmtConn == nil {
 		_ = r.Stop()
@@ -564,6 +598,9 @@ func startAttempt(rawOvpn, username, password string, useUserPass bool, dnsOverr
 			msg = "openvpn disconnected during handshake"
 		}
 		return nil, fmt.Errorf("%s", msg)
+	case <-ctx.Done():
+		_ = r.Stop()
+		return nil, fmt.Errorf("connection cancelled")
 	case <-time.After(24 * time.Second):
 		curSt := r.Stats().State
 		_ = r.Stop()

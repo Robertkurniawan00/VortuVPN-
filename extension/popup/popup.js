@@ -1,12 +1,5 @@
 // VortuVPN Extension - Popup Controller (v1.2 · 2-Mode Desktop & Extension-Only)
 
-const COUNTRY_EMOJI = {
-  auto: "⚡", sg: "🇸🇬", jp: "🇯🇵", kr: "🇰🇷", us: "🇺🇸", gb: "🇬🇧",
-  de: "🇩🇪", nl: "🇳🇱", fr: "🇫🇷", ca: "🇨🇦", au: "🇦🇺", hk: "🇭🇰",
-  tw: "🇹🇼", in: "🇮🇳", th: "🇹🇭", vn: "🇻🇳", my: "🇲🇾", ru: "🇷🇺",
-  id: "🇮🇩", ch: "🇨🇭", se: "🇸🇪"
-};
-
 document.addEventListener("DOMContentLoaded", async () => {
   const btnToggleConnect = document.getElementById("btnToggleConnect");
   const statusBadge = document.getElementById("statusBadge");
@@ -107,15 +100,14 @@ document.addEventListener("DOMContentLoaded", async () => {
           if (c.code === "auto") continue;
           const opt = document.createElement("option");
           opt.value = c.code;
-          const flag = COUNTRY_EMOJI[c.code] || "🌐";
-          opt.textContent = `${flag} ${c.name} (${c.code.toUpperCase()})`;
+          opt.textContent = `[${c.code.toUpperCase()}] ${c.name}`;
           grp.appendChild(opt);
         }
         serverSelect.appendChild(grp);
 
         const optCustom = document.createElement("option");
         optCustom.value = "custom";
-        optCustom.textContent = "⚙ Custom SOCKS5 / HTTP Proxy";
+        optCustom.textContent = "Custom SOCKS5 / HTTP Proxy";
         serverSelect.appendChild(optCustom);
       } else {
         const optS5 = document.createElement("option");
@@ -135,10 +127,10 @@ document.addEventListener("DOMContentLoaded", async () => {
             const opt = document.createElement("option");
             opt.value = `desktop_srv:${s.id}`;
             const cc = (s.country_code || "globe").toLowerCase();
-            const flag = COUNTRY_EMOJI[cc] || `[${cc.toUpperCase()}]`;
+            const tag = cc === "globe" ? "[GL]" : `[${cc.toUpperCase()}]`;
             const lat = typeof s.latency_ms === "number" ? ` · ${Math.round(s.latency_ms)} ms` : "";
             const proto = s.protocol === "OpenVPN" ? "OVPN" : "WG";
-            opt.textContent = `${flag} ${s.name} (${proto}${lat})`;
+            opt.textContent = `${tag} ${s.name} (${proto}${lat})`;
             grp.appendChild(opt);
           }
           serverSelect.appendChild(grp);
@@ -474,6 +466,10 @@ document.addEventListener("DOMContentLoaded", async () => {
         localErrorOverride = errMsg;
         sendMsg({ type: "GET_STATE" }, (sResp) => {
           syncUI(sResp.state, sResp.coreStatus, sResp.desktopServers, sResp.extCountries);
+          setTimeout(() => {
+            fetchPublicIP();
+            measurePing();
+          }, 350);
         });
       }
     );
@@ -549,6 +545,10 @@ document.addEventListener("DOMContentLoaded", async () => {
         localErrorOverride = errMsg;
         sendMsg({ type: "GET_STATE" }, (sResp) => {
           syncUI(sResp.state, sResp.coreStatus, sResp.desktopServers, sResp.extCountries);
+          setTimeout(() => {
+            fetchPublicIP();
+            measurePing();
+          }, 350);
         });
       }
     );

@@ -4,6 +4,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -69,6 +70,7 @@ type Engine struct {
 	catalogSynced      bool
 	requestedProfileID string
 	lastPipePollAt     time.Time
+	connectCancel      context.CancelFunc
 
 	prevSampleAt time.Time
 	prevRxBytes  uint64
@@ -138,11 +140,25 @@ func waitForHandshake(dev *device.Device, timeout time.Duration) bool {
 	return false
 }
 
+func (e *Engine) cancelInflightConnect() {
+	e.mu.Lock()
+	cancel := e.connectCancel
+	e.connectCancel = nil
+	e.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
 func (e *Engine) Connect(cfg ipc.ConnectConfig) (ipc.TunnelStatus, error) {
+	e.cancelInflightConnect()
 	e.opMu.Lock()
 	defer e.opMu.Unlock()
 
+	ctx, cancel := context.WithCancel(context.Background())
+
 	e.mu.Lock()
+	e.connectCancel = cancel
 	e.requestedProfileID = ""
 	if e.wgDev != nil || e.ovpnRunner != nil {
 		e.disconnectLocked()
@@ -157,8 +173,10 @@ func (e *Engine) Connect(cfg ipc.ConnectConfig) (ipc.TunnelStatus, error) {
 	}
 
 	if strings.EqualFold(strings.TrimSpace(cfg.Protocol), "openvpn") || strings.TrimSpace(cfg.OvpnConfig) != "" {
-		return e.connectOpenVpn(cfg)
+		defer e.cancelInflightConnect()
+		return e.connectOpenVpn(ctx, cfg)
 	}
+	defer e.cancelInflightConnect()
 
 	if strings.TrimSpace(cfg.AdapterName) == "" {
 		cfg.AdapterName = "VortuVPN0"
@@ -390,7 +408,7 @@ func (e *Engine) Connect(cfg ipc.ConnectConfig) (ipc.TunnelStatus, error) {
 
 // connectOpenVpn must be called with e.opMu held and e.mu held; it releases e.mu during
 // blocking DNS resolution and OpenVPN handshake so status polls remain responsive.
-func (e *Engine) connectOpenVpn(cfg ipc.ConnectConfig) (ipc.TunnelStatus, error) {
+func (e *Engine) connectOpenVpn(ctx context.Context, cfg ipc.ConnectConfig) (ipc.TunnelStatus, error) {
 	e.state = "Connecting"
 	e.protocol = "OpenVPN"
 	e.profileName = cfg.ProfileName
@@ -411,7 +429,7 @@ func (e *Engine) connectOpenVpn(cfg ipc.ConnectConfig) (ipc.TunnelStatus, error)
 		allBypass = append(allBypass, resolveBypassDomainCIDRs(cfg.BypassDomains)...)
 	}
 
-	runner, err := ovpn.Start(cfg.OvpnConfig, cfg.OvpnUsername, cfg.OvpnPassword, effectiveDNS, allBypass, func() {
+	runner, err := ovpn.StartWithContext(ctx, cfg.OvpnConfig, cfg.OvpnUsername, cfg.OvpnPassword, effectiveDNS, allBypass, func() {
 		e.Disconnect()
 	})
 	if err != nil {
@@ -459,6 +477,7 @@ func (e *Engine) connectOpenVpn(cfg ipc.ConnectConfig) (ipc.TunnelStatus, error)
 }
 
 func (e *Engine) Disconnect() ipc.TunnelStatus {
+	e.cancelInflightConnect()
 	e.opMu.Lock()
 	defer e.opMu.Unlock()
 	e.mu.Lock()
@@ -563,6 +582,7 @@ func (e *Engine) SetKillSwitch(enable bool) (ipc.TunnelStatus, error) {
 }
 
 func (e *Engine) DisconnectExternal() ipc.TunnelStatus {
+	e.cancelInflightConnect()
 	e.opMu.Lock()
 	defer e.opMu.Unlock()
 	e.mu.Lock()

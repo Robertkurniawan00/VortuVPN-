@@ -21,34 +21,94 @@ public static class NetworkDiagnostics
 
     public static async Task<PublicIpInfo> GetPublicIpTraceAsync(CancellationToken ct = default)
     {
-        var sw = Stopwatch.StartNew();
-        using var req = new HttpRequestMessage(HttpMethod.Get, "https://1.1.1.1/cdn-cgi/trace");
-        req.Headers.UserAgent.ParseAdd("VortuVPN/1.0");
-        using var resp = await Http.SendAsync(req, ct).ConfigureAwait(false);
-        resp.EnsureSuccessStatusCode();
-        string body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-        sw.Stop();
-
-        var info = new PublicIpInfo
+        try
         {
-            TraceLatencyMs = Math.Round(sw.Elapsed.TotalMilliseconds, 1)
-        };
+            using var cfCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cfCts.CancelAfter(TimeSpan.FromSeconds(5));
+            var sw = Stopwatch.StartNew();
+            using var req = new HttpRequestMessage(HttpMethod.Get, "https://1.1.1.1/cdn-cgi/trace");
+            req.Headers.UserAgent.ParseAdd("VortuVPN/1.0");
+            using var resp = await Http.SendAsync(req, cfCts.Token).ConfigureAwait(false);
+            resp.EnsureSuccessStatusCode();
+            string body = await resp.Content.ReadAsStringAsync(cfCts.Token).ConfigureAwait(false);
+            sw.Stop();
 
-        foreach (var line in body.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
-        {
-            int idx = line.IndexOf('=');
-            if (idx <= 0) continue;
-            string k = line[..idx].Trim();
-            string v = line[(idx + 1)..].Trim();
-            switch (k)
+            var info = new PublicIpInfo
             {
-                case "ip": info.Ip = v; break;
-                case "colo": info.Colo = v; break;
-                case "loc": info.Country = v; break;
-                case "warp": info.WarpState = v; break;
+                TraceLatencyMs = Math.Round(sw.Elapsed.TotalMilliseconds, 1)
+            };
+
+            foreach (var line in body.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+            {
+                int idx = line.IndexOf('=');
+                if (idx <= 0) continue;
+                string k = line[..idx].Trim();
+                string v = line[(idx + 1)..].Trim();
+                switch (k)
+                {
+                    case "ip": info.Ip = v; break;
+                    case "colo": info.Colo = v; break;
+                    case "loc": info.Country = v; break;
+                    case "warp": info.WarpState = v; break;
+                }
+            }
+            if (!string.IsNullOrWhiteSpace(info.Ip)) return info;
+        }
+        catch when (!ct.IsCancellationRequested)
+        {
+            // Fall through to multi-provider IP lookup when 1.1.1.1 is throttled/unreachable over relay
+        }
+
+        try
+        {
+            using var geoCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            geoCts.CancelAfter(TimeSpan.FromSeconds(5));
+            var sw = Stopwatch.StartNew();
+            using var req = new HttpRequestMessage(HttpMethod.Get, "http://ip-api.com/json/?fields=query,countryCode,isp");
+            req.Headers.UserAgent.ParseAdd("VortuVPN/1.0");
+            using var resp = await Http.SendAsync(req, geoCts.Token).ConfigureAwait(false);
+            resp.EnsureSuccessStatusCode();
+            string json = await resp.Content.ReadAsStringAsync(geoCts.Token).ConfigureAwait(false);
+            sw.Stop();
+            using var doc = System.Text.Json.JsonDocument.Parse(json);
+            if (doc.RootElement.TryGetProperty("query", out var ipProp) && !string.IsNullOrWhiteSpace(ipProp.GetString()))
+            {
+                string cc = doc.RootElement.TryGetProperty("countryCode", out var ccProp) ? (ccProp.GetString() ?? "Relay") : "Relay";
+                string isp = doc.RootElement.TryGetProperty("isp", out var ispProp) ? (ispProp.GetString() ?? "VPN") : "VPN";
+                return new PublicIpInfo
+                {
+                    Ip = ipProp.GetString()!,
+                    Country = cc,
+                    Colo = isp.Length > 18 ? isp[..18] : isp,
+                    WarpState = "off",
+                    TraceLatencyMs = Math.Round(sw.Elapsed.TotalMilliseconds, 1)
+                };
             }
         }
-        return info;
+        catch when (!ct.IsCancellationRequested)
+        {
+            // Fall through to ipify
+        }
+
+        using var ipifyCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        ipifyCts.CancelAfter(TimeSpan.FromSeconds(5));
+        var sw3 = Stopwatch.StartNew();
+        using var req3 = new HttpRequestMessage(HttpMethod.Get, "https://api.ipify.org?format=json");
+        req3.Headers.UserAgent.ParseAdd("VortuVPN/1.0");
+        using var resp3 = await Http.SendAsync(req3, ipifyCts.Token).ConfigureAwait(false);
+        resp3.EnsureSuccessStatusCode();
+        string j3 = await resp3.Content.ReadAsStringAsync(ipifyCts.Token).ConfigureAwait(false);
+        sw3.Stop();
+        using var d3 = System.Text.Json.JsonDocument.Parse(j3);
+        string ip3 = d3.RootElement.TryGetProperty("ip", out var p3) ? (p3.GetString() ?? "-") : "-";
+        return new PublicIpInfo
+        {
+            Ip = ip3,
+            Country = "Verified",
+            Colo = "Exit",
+            WarpState = "off",
+            TraceLatencyMs = Math.Round(sw3.Elapsed.TotalMilliseconds, 1)
+        };
     }
 
     public static async Task<string> FetchSubscriptionTextAsync(string url, CancellationToken ct = default)

@@ -99,18 +99,29 @@ async function saveState(patch) {
   await chrome.storage.local.set(patch);
 }
 
-async function fetchJsonWithTimeout(url, opts = {}, timeoutMs = 4500) {
+async function fetchTextWithTimeout(url, opts = {}, timeoutMs = 7000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url, { cache: "no-store", ...opts, signal: controller.signal });
-    if (!res.ok) return { ok: false, status: res.status, data: null };
-    const data = await res.json();
-    return { ok: true, status: res.status, data };
+    if (!res.ok) return { ok: false, status: res.status, text: "", error: `HTTP ${res.status}` };
+    const text = await res.text();
+    return { ok: true, status: res.status, text };
   } catch (err) {
-    return { ok: false, status: 0, error: err && err.message ? err.message : "Network error", data: null };
+    return { ok: false, status: 0, error: err && err.message ? err.message : "Network error", text: "" };
   } finally {
     clearTimeout(timer);
+  }
+}
+
+async function fetchJsonWithTimeout(url, opts = {}, timeoutMs = 7000) {
+  const r = await fetchTextWithTimeout(url, opts, timeoutMs);
+  if (!r.ok) return { ok: false, status: r.status, error: r.error, data: null };
+  try {
+    const data = JSON.parse(r.text);
+    return { ok: true, status: r.status, data };
+  } catch (err) {
+    return { ok: false, status: r.status, error: err && err.message ? err.message : "Invalid JSON", data: null };
   }
 }
 
@@ -368,37 +379,67 @@ async function syncAllWithCore(state, pushShieldToCore = false) {
 async function fetchExtCountryCandidates(countryCode) {
   const cc = String(countryCode || "auto").toLowerCase();
   const rawList = [];
+  let hadSuccessfulSource = false;
+  let lastError = "";
 
   if (cc === "auto") {
     const topCountries = ["SG", "JP", "US", "DE", "NL", "KR"];
     const fetches = topCountries.map((c) =>
-      fetchJsonWithTimeout(`https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/countries/${c}/data.json`, {}, 4500)
+      fetchJsonWithTimeout(`https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/countries/${c}/data.json`, {}, 7000)
     );
     const settled = await Promise.all(fetches);
     for (let i = 0; i < settled.length; i++) {
       const r = settled[i];
       if (r.ok && Array.isArray(r.data)) {
+        hadSuccessfulSource = true;
         const s5 = r.data.filter((x) => x.protocol === "socks5").slice(0, 4);
         const httpsList = r.data.filter((x) => x.protocol === "https").slice(0, 2);
         rawList.push(...s5, ...httpsList);
+      } else if (r.error) {
+        lastError = r.error;
+      }
+    }
+    if (rawList.length === 0) {
+      const geoAuto = await fetchJsonWithTimeout(
+        "https://proxylist.geonode.com/api/proxy-list?limit=30&page=1&sort_by=lastChecked&sort_type=desc&protocols=socks5%2Chttps%2Chttp",
+        {},
+        7000
+      );
+      if (geoAuto.ok && geoAuto.data && Array.isArray(geoAuto.data.data)) {
+        hadSuccessfulSource = true;
+        for (const item of geoAuto.data.data) {
+          const proto = Array.isArray(item.protocols) && item.protocols.length > 0 ? item.protocols[0] : "socks5";
+          rawList.push({
+            protocol: proto,
+            ip: item.ip,
+            port: parseInt(item.port, 10),
+            geolocation: { country: (item.country || "auto").toUpperCase(), city: item.city || "" }
+          });
+        }
+      } else if (geoAuto.error) {
+        lastError = geoAuto.error;
       }
     }
   } else {
     const upper = cc.toUpperCase();
-    const primary = await fetchJsonWithTimeout(
-      `https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/countries/${upper}/data.json`,
-      {},
-      5000
-    );
-    if (primary.ok && Array.isArray(primary.data)) {
-      rawList.push(...primary.data);
+    const [primary, ghMirror, geo, psSocks, psHttps] = await Promise.all([
+      fetchJsonWithTimeout(`https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/countries/${upper}/data.json`, {}, 7500),
+      fetchJsonWithTimeout(`https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/countries/${upper}/data.json`, {}, 7500),
+      fetchJsonWithTimeout(`https://proxylist.geonode.com/api/proxy-list?country=${upper}&limit=30&page=1&sort_by=lastChecked&sort_type=desc&protocols=socks5%2Chttps%2Chttp`, {}, 6500),
+      fetchTextWithTimeout(`https://api.proxyscrape.com/v2/?request=displayproxies&protocol=socks5&country=${upper}&timeout=5000`, {}, 6500),
+      fetchTextWithTimeout(`https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&country=${upper}&ssl=yes&timeout=5000`, {}, 6500)
+    ]);
+
+    for (const src of [primary, ghMirror]) {
+      if (src.ok && Array.isArray(src.data)) {
+        hadSuccessfulSource = true;
+        rawList.push(...src.data);
+      } else if (src.error) {
+        lastError = src.error;
+      }
     }
-    const geo = await fetchJsonWithTimeout(
-      `https://proxylist.geonode.com/api/proxy-list?country=${upper}&limit=30&page=1&sort_by=lastChecked&sort_type=desc&protocols=socks5%2Chttps%2Chttp`,
-      {},
-      4500
-    );
     if (geo.ok && geo.data && Array.isArray(geo.data.data)) {
+      hadSuccessfulSource = true;
       for (const item of geo.data.data) {
         const proto = Array.isArray(item.protocols) && item.protocols.length > 0 ? item.protocols[0] : "socks5";
         rawList.push({
@@ -408,7 +449,28 @@ async function fetchExtCountryCandidates(countryCode) {
           geolocation: { country: upper, city: item.city || "" }
         });
       }
+    } else if (geo.error) {
+      lastError = geo.error;
     }
+    const parsePlainProxies = (resObj, proto) => {
+      if (!resObj.ok || !resObj.text) {
+        if (resObj.error) lastError = resObj.error;
+        return;
+      }
+      hadSuccessfulSource = true;
+      for (const line of resObj.text.split(/\r?\n/)) {
+        const tr = line.trim();
+        const colon = tr.lastIndexOf(":");
+        if (colon <= 0) continue;
+        const ip = tr.slice(0, colon);
+        const port = parseInt(tr.slice(colon + 1), 10);
+        if (ip && Number.isInteger(port)) {
+          rawList.push({ protocol: proto, ip, port, geolocation: { country: upper, city: "" } });
+        }
+      }
+    };
+    parsePlainProxies(psSocks, "socks5");
+    parsePlainProxies(psHttps, "https");
   }
 
   // Normalize, deduplicate, skip dead cache, prioritize socks5 > https > http
@@ -435,7 +497,7 @@ async function fetchExtCountryCandidates(countryCode) {
 
   const tierScore = (s) => (s === "socks5" ? 0 : s === "https" ? 1 : 2);
   normalized.sort((a, b) => tierScore(a.scheme) - tierScore(b.scheme));
-  return normalized;
+  return { candidates: normalized, hadSuccessfulSource, lastError };
 }
 
 // Probe active chrome.proxy configuration through real HTTPS traffic
@@ -505,18 +567,23 @@ async function connectExtensionOnlyCountry(countryCode, excludeCurrent = false) 
     extStatusText: `Finding ${countryMeta.name} relays...`
   });
 
-  // Always clear proxy to DIRECT before downloading candidate lists
+  // Always clear proxy to DIRECT and let Chrome settle before downloading candidate lists
   await setProxyConfigAsync({ mode: "direct" });
+  await new Promise((r) => setTimeout(r, 150));
 
-  const candidates = await fetchExtCountryCandidates(countryCode);
+  const fetchRes = await fetchExtCountryCandidates(countryCode);
   if (mySeq !== extConnectSeq) {
     return { success: false, cancelled: true };
   }
 
+  const candidates = fetchRes.candidates || [];
   if (candidates.length === 0) {
     await saveState({ connected: false, extBusy: false, extStatusText: "", activeExtProxy: null });
     await applyPrivacySettings({ ...state, connected: false }, false);
-    return { success: false, error: `No proxy list found for ${countryMeta.name}. Try another country or Custom Proxy.` };
+    const errMsg = !fetchRes.hadSuccessfulSource
+      ? `Cannot reach proxy directory (${fetchRes.lastError || "internet offline or Desktop VPN blocking"}).`
+      : `No live proxy relays currently listed for ${countryMeta.name}. Try another country or Custom Proxy.`;
+    return { success: false, error: errMsg };
   }
 
   const maxTry = Math.min(candidates.length, 14);
@@ -531,7 +598,7 @@ async function connectExtensionOnlyCountry(countryCode, excludeCurrent = false) 
     const setRes = await setProxyConfigAsync({ mode: "pac_script", pacScript: { data: pac } });
     if (!setRes.ok) continue;
 
-    const probe = await probeCurrentProxyEgress(2300);
+    const probe = await probeCurrentProxyEgress(2800);
     if (mySeq !== extConnectSeq) {
       return { success: false, cancelled: true };
     }

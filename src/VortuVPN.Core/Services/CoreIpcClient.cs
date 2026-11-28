@@ -8,7 +8,6 @@ namespace VortuVPN.Core.Services;
 public sealed class CoreIpcClient : IDisposable
 {
     private const string PipeName = "VortuVPNCore";
-    private readonly SemaphoreSlim _mutex = new(1, 1);
 
     private sealed class RpcResponse
     {
@@ -24,64 +23,58 @@ public sealed class CoreIpcClient : IDisposable
         timeoutCts.CancelAfter(timeoutMs);
         var tok = timeoutCts.Token;
 
-        await _mutex.WaitAsync(tok).ConfigureAwait(false);
-        try
+        // Each RPC call opens an independent NamedPipeClientStream handled concurrently by vortuvpn-core,
+        // so status/disconnect never deadlock behind an in-flight connect attempt.
+        using var client = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+        await client.ConnectAsync(2500, tok).ConfigureAwait(false);
+
+        string reqId = Guid.NewGuid().ToString("N");
+        var payload = new Dictionary<string, object?>
         {
-            using var client = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
-            await client.ConnectAsync(2500, tok).ConfigureAwait(false);
-
-            string reqId = Guid.NewGuid().ToString("N");
-            var payload = new Dictionary<string, object?>
-            {
-                ["id"] = reqId,
-                ["method"] = method
-            };
-            if (parameters is not null)
-            {
-                payload["params"] = parameters;
-            }
-
-            string jsonLine = JsonSerializer.Serialize(payload) + "\n";
-            byte[] reqBytes = Encoding.UTF8.GetBytes(jsonLine);
-            await client.WriteAsync(reqBytes, tok).ConfigureAwait(false);
-            await client.FlushAsync(tok).ConfigureAwait(false);
-
-            using var reader = new StreamReader(client, Encoding.UTF8, leaveOpen: true);
-            string? respLine = await reader.ReadLineAsync(tok).ConfigureAwait(false);
-            if (string.IsNullOrWhiteSpace(respLine))
-            {
-                throw new IOException("Empty IPC response from vortuvpn-core.");
-            }
-
-            var resp = JsonSerializer.Deserialize<RpcResponse>(respLine)
-                       ?? throw new InvalidDataException("Malformed IPC JSON response.");
-            if (!string.IsNullOrEmpty(resp.id) && !string.Equals(resp.id, reqId, StringComparison.Ordinal))
-            {
-                throw new InvalidDataException($"Mismatched IPC response ID (expected {reqId}, got {resp.id}).");
-            }
-            if (!resp.ok)
-            {
-                throw new InvalidOperationException(resp.error ?? $"IPC method '{method}' failed.");
-            }
-
-            if (typeof(T) == typeof(bool))
-            {
-                if (resp.data.ValueKind is JsonValueKind.True or JsonValueKind.False)
-                {
-                    return (T)(object)resp.data.GetBoolean();
-                }
-                return (T)(object)true;
-            }
-
-            return resp.data.Deserialize<T>() ?? throw new InvalidDataException($"Could not deserialize {typeof(T).Name}.");
-        }
-        finally
+            ["id"] = reqId,
+            ["method"] = method
+        };
+        if (parameters is not null)
         {
-            _mutex.Release();
+            payload["params"] = parameters;
         }
+
+        string jsonLine = JsonSerializer.Serialize(payload) + "\n";
+        byte[] reqBytes = Encoding.UTF8.GetBytes(jsonLine);
+        await client.WriteAsync(reqBytes, tok).ConfigureAwait(false);
+        await client.FlushAsync(tok).ConfigureAwait(false);
+
+        using var reader = new StreamReader(client, Encoding.UTF8, leaveOpen: true);
+        string? respLine = await reader.ReadLineAsync(tok).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(respLine))
+        {
+            throw new IOException("Empty IPC response from vortuvpn-core.");
+        }
+
+        var resp = JsonSerializer.Deserialize<RpcResponse>(respLine)
+                   ?? throw new InvalidDataException("Malformed IPC JSON response.");
+        if (!string.IsNullOrEmpty(resp.id) && !string.Equals(resp.id, reqId, StringComparison.Ordinal))
+        {
+            throw new InvalidDataException($"Mismatched IPC response ID (expected {reqId}, got {resp.id}).");
+        }
+        if (!resp.ok)
+        {
+            throw new InvalidOperationException(resp.error ?? $"IPC method '{method}' failed.");
+        }
+
+        if (typeof(T) == typeof(bool))
+        {
+            if (resp.data.ValueKind is JsonValueKind.True or JsonValueKind.False)
+            {
+                return (T)(object)resp.data.GetBoolean();
+            }
+            return (T)(object)true;
+        }
+
+        return resp.data.Deserialize<T>() ?? throw new InvalidDataException($"Could not deserialize {typeof(T).Name}.");
     }
 
-    public void Dispose() => _mutex.Dispose();
+    public void Dispose() { }
 
     public Task<TunnelStatus> GetStatusAsync(CancellationToken ct = default)
         => CallAsync<TunnelStatus>("status", null, 3000, ct);
