@@ -364,37 +364,37 @@ public sealed class TunnelManager : IAsyncDisposable
             }
         }
 
+        async Task<double?> ProbeProfileOnceAsync(VpnProfile p)
+        {
+            try
+            {
+                if (!p.IsOpenVpn && canHandshakeProbe && !string.IsNullOrWhiteSpace(p.PrivateKey) && !string.IsNullOrWhiteSpace(p.PeerPublicKey))
+                {
+                    var hs = await _ipc.ProbeHandshakeAsync(p, ct).ConfigureAwait(false);
+                    return hs.Reachable ? Math.Max(1.0, Math.Round(hs.LatencyMs, 0)) : null;
+                }
+                if (p.IsOpenVpn)
+                {
+                    bool isTcpOvpn = OpenVpnConfigParser.IsTcp(p.OvpnConfig);
+                    return isTcpOvpn
+                        ? await VpnGateDirectoryService.ProbeOpenVpnTcpDaemonAsync(p.Endpoint, p.OvpnConfig, 2600, ct).ConfigureAwait(false)
+                        : await VpnGateDirectoryService.ProbeOpenVpnUdpDaemonAsync(p.Endpoint, p.OvpnConfig, 2200, ct).ConfigureAwait(false);
+                }
+                return await MeasureEndpointLatencyAsync(p.Endpoint, preferTcpPort: false, ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
         using var sem = new SemaphoreSlim(8, 8);
         var tasks = list.Select(async p =>
         {
             await sem.WaitAsync(ct).ConfigureAwait(false);
             try
             {
-                if (!p.IsOpenVpn && canHandshakeProbe && !string.IsNullOrWhiteSpace(p.PrivateKey) && !string.IsNullOrWhiteSpace(p.PeerPublicKey))
-                {
-                    var hs = await _ipc.ProbeHandshakeAsync(p, ct).ConfigureAwait(false);
-                    p.LastLatencyMs = hs.Reachable ? Math.Max(1.0, Math.Round(hs.LatencyMs, 0)) : null;
-                    return p;
-                }
-                if (p.IsOpenVpn)
-                {
-                    bool isTcpOvpn = OpenVpnConfigParser.IsTcp(p.OvpnConfig);
-                    if (isTcpOvpn)
-                    {
-                        p.LastLatencyMs = await VpnGateDirectoryService.ProbeOpenVpnTcpDaemonAsync(p.Endpoint, p.OvpnConfig, 2800, ct).ConfigureAwait(false);
-                    }
-                    else
-                    {
-                        p.LastLatencyMs = await VpnGateDirectoryService.ProbeOpenVpnUdpDaemonAsync(p.Endpoint, 2200, ct).ConfigureAwait(false);
-                    }
-                    return p;
-                }
-                p.LastLatencyMs = await MeasureEndpointLatencyAsync(p.Endpoint, preferTcpPort: false, ct).ConfigureAwait(false);
-                return p;
-            }
-            catch
-            {
-                p.LastLatencyMs = null;
+                p.LastLatencyMs = await ProbeProfileOnceAsync(p).ConfigureAwait(false);
                 return p;
             }
             finally
@@ -403,10 +403,38 @@ public sealed class TunnelManager : IAsyncDisposable
             }
         });
         var measured = await Task.WhenAll(tasks).ConfigureAwait(false);
-        return measured
+        var candidates = measured
             .Where(p => p.LastLatencyMs.HasValue)
             .OrderBy(p => p.LastLatencyMs!.Value)
+            .ToList();
+
+        if (candidates.Count == 0) return null;
+
+        // Multi-sample verification on top finalists: eliminates lucky 1-packet spikes and high-jitter relays.
+        var finalists = candidates.Take(5).ToList();
+        var finalistTasks = finalists.Select(async p =>
+        {
+            double first = p.LastLatencyMs!.Value;
+            double? second = await ProbeProfileOnceAsync(p).ConfigureAwait(false);
+            if (second.HasValue)
+            {
+                double avg = (first + second.Value) * 0.5;
+                double jitterPenalty = Math.Abs(second.Value - first) * 0.25;
+                p.LastLatencyMs = Math.Max(1.0, Math.Round(avg, 0));
+                return (Profile: p, ScoreMs: avg + jitterPenalty, Confirmed: true);
+            }
+            p.LastLatencyMs = null; // Dropped on 2nd probe -> unstable/dead
+            return (Profile: p, ScoreMs: double.MaxValue, Confirmed: false);
+        });
+
+        var verified = await Task.WhenAll(finalistTasks).ConfigureAwait(false);
+        var bestVerified = verified
+            .Where(x => x.Confirmed)
+            .OrderBy(x => x.ScoreMs)
+            .Select(x => x.Profile)
             .FirstOrDefault();
+
+        return bestVerified ?? candidates.FirstOrDefault(p => p.LastLatencyMs.HasValue);
     }
 
     public static async Task<double?> MeasureEndpointLatencyAsync(string endpoint, bool preferTcpPort = false, CancellationToken ct = default)

@@ -1686,10 +1686,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                         if (string.Equals(st.State, "Connected", StringComparison.OrdinalIgnoreCase))
                         {
                             var probe = await _tunnel.Ipc.ProbeAsync("1.1.1.1", 443, ct);
-                            if (probe.Reachable)
-                            {
-                                RttText = $"{probe.LatencyMs:0.0} ms";
-                            }
+                            RttText = probe.Reachable ? $"{probe.LatencyMs:0.0} ms" : "Timeout";
                         }
                         try
                         {

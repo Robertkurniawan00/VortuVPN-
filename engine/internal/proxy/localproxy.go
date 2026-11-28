@@ -213,15 +213,14 @@ func (p *LocalProxy) handleSocks5(client net.Conn, br *bufio.Reader) {
 
 func dialUpstream(target string) (net.Conn, error) {
 	dialer := &net.Dialer{
-		Timeout:       10 * time.Second,
-		KeepAlive:     30 * time.Second,
-		FallbackDelay: 100 * time.Millisecond,
+		Timeout:   6 * time.Second,
+		KeepAlive: 30 * time.Second,
 	}
-	conn, err := dialer.Dial("tcp", target)
+	// Prefer IPv4 first so dual-stack CDN hosts do not stall waiting on blackholed IPv6 inside IPv4-only tunnels.
+	conn, err := dialer.Dial("tcp4", target)
 	if err != nil {
-		// Retry IPv4 explicitly in case IPv6 is blocked on tunnel-only interfaces
-		if conn4, err4 := dialer.Dial("tcp4", target); err4 == nil {
-			conn = conn4
+		if conn6, err6 := dialer.Dial("tcp6", target); err6 == nil {
+			conn = conn6
 			err = nil
 		}
 	}

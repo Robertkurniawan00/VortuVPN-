@@ -404,28 +404,28 @@ func hasOvpnAuthUserPass(ovpnText string) bool {
 
 func probeOvpnDaemon(endpoint string, isTCP bool) (float64, bool) {
 	if isTCP {
-		t0 := time.Now()
 		c, err := net.DialTimeout("tcp", endpoint, 2500*time.Millisecond)
 		if err != nil {
 			return 0, false
 		}
 		defer c.Close()
-		rtt := float64(time.Since(t0).Milliseconds())
-		if rtt < 1 {
-			rtt = 1
-		}
 		_ = c.SetDeadline(time.Now().Add(2500 * time.Millisecond))
 		frame := make([]byte, 16)
 		frame[0] = 0x00
 		frame[1] = 0x0E
 		frame[2] = 0x38
 		_, _ = rand.Read(frame[3:11])
+		t0 := time.Now()
 		if _, err := c.Write(frame); err != nil {
 			return 0, false
 		}
 		hdr := make([]byte, 3)
 		if _, err := io.ReadFull(c, hdr); err != nil {
 			return 0, false
+		}
+		rtt := float64(time.Since(t0).Milliseconds())
+		if rtt < 1 {
+			rtt = 1
 		}
 		op := hdr[2] >> 3
 		if op == 8 || op == 1 {

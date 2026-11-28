@@ -181,3 +181,102 @@ func TestDnsProxyFailsOverAcrossUpstreams(t *testing.T) {
 		t.Fatalf("unexpected failover DNS response header")
 	}
 }
+
+func TestDnsProxyTruncatedUdpFallsBackToTcp(t *testing.T) {
+	tcpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("tcp Listen: %v", err)
+	}
+	defer tcpLn.Close()
+	addr := tcpLn.Addr().String()
+
+	udpPC, err := net.ListenPacket("udp", addr)
+	if err != nil {
+		t.Fatalf("udp ListenPacket(%s): %v", addr, err)
+	}
+	defer udpPC.Close()
+
+	// UDP responder sets TC=1 (truncated bit 0x02) so DnsProxy retries over TCP.
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			n, clientAddr, err := udpPC.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			resp := make([]byte, n)
+			copy(resp, buf[:n])
+			resp[2] |= 0x82 // QR=1, TC=1
+			resp[3] = 0x80
+			_, _ = udpPC.WriteTo(resp, clientAddr)
+		}
+	}()
+
+	// TCP responder returns full non-truncated DNS answer (TC=0, ANCOUNT=1).
+	go func() {
+		for {
+			c, err := tcpLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				var hdr [2]byte
+				if _, err := conn.Read(hdr[:]); err != nil {
+					return
+				}
+				qLen := int(binary.BigEndian.Uint16(hdr[:]))
+				q := make([]byte, qLen)
+				for off := 0; off < qLen; {
+					rn, err := conn.Read(q[off:])
+					if rn > 0 {
+						off += rn
+					}
+					if err != nil {
+						return
+					}
+				}
+				ans := make([]byte, len(q)+16)
+				copy(ans, q)
+				ans[2] = (q[2] | 0x80) &^ 0x02 // QR=1, TC=0
+				ans[3] = 0x80
+				binary.BigEndian.PutUint16(ans[6:8], 1) // ANCOUNT=1
+				out := make([]byte, 2+len(ans))
+				binary.BigEndian.PutUint16(out[:2], uint16(len(ans)))
+				copy(out[2:], ans)
+				_, _ = conn.Write(out)
+			}(c)
+		}
+	}()
+
+	dp, err := StartDnsProxy("127.0.0.1:0", addr, NewBlocklist())
+	if err != nil {
+		t.Fatalf("StartDnsProxy: %v", err)
+	}
+	defer dp.Close()
+
+	client, err := net.DialTimeout("udp", dp.Addr(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial DnsProxy: %v", err)
+	}
+	defer client.Close()
+	_ = client.SetDeadline(time.Now().Add(4 * time.Second))
+
+	if _, err := client.Write(buildDnsQuery(0x7788, "cdn.example.net")); err != nil {
+		t.Fatalf("write query: %v", err)
+	}
+	resp := make([]byte, 1024)
+	n, err := client.Read(resp)
+	if err != nil || n < 12 {
+		t.Fatalf("read response: n=%d err=%v", n, err)
+	}
+	if binary.BigEndian.Uint16(resp[0:2]) != 0x7788 {
+		t.Fatalf("unexpected transaction id")
+	}
+	if (resp[2] & 0x02) != 0 {
+		t.Fatalf("expected non-truncated TCP DNS response (TC=0), got flags 0x%02x", resp[2])
+	}
+	if an := binary.BigEndian.Uint16(resp[6:8]); an != 1 {
+		t.Fatalf("expected ANCOUNT=1 from TCP fallback, got %d", an)
+	}
+}

@@ -229,6 +229,37 @@ int passed = 0;
     passed++;
 }
 
+// 11. ProbeOpenVpnTcpDaemonAsync measures real OpenVPN daemon round-trip (not TCP SYN-ACK alone)
+{
+    var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+    listener.Start();
+    int port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+    var serverTask = Task.Run(async () =>
+    {
+        using var client = await listener.AcceptTcpClientAsync();
+        using var stream = client.GetStream();
+        byte[] req = new byte[16];
+        int got = 0;
+        while (got < 16)
+        {
+            int n = await stream.ReadAsync(req.AsMemory(got, 16 - got));
+            if (n <= 0) return;
+            got += n;
+        }
+        await Task.Delay(75);
+        byte[] reply = [0x00, 0x0E, 0x40, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 0];
+        await stream.WriteAsync(reply);
+        await stream.FlushAsync();
+    });
+
+    double? rtt = await VpnGateDirectoryService.ProbeOpenVpnTcpDaemonAsync($"127.0.0.1:{port}", "", 2500);
+    await serverTask;
+    listener.Stop();
+    Assert(rtt.HasValue && rtt.Value >= 55.0, $"Expected OpenVPN daemon RTT >= 55 ms reflecting server reply delay, got {rtt}");
+    Console.WriteLine($"[PASS] ProbeOpenVpnTcpDaemonAsync measures full daemon RTT ({rtt.Value:0} ms)");
+    passed++;
+}
+
 Console.WriteLine($"All {passed} C# Core tests passed.");
 
 if (args.Contains("--live", StringComparer.OrdinalIgnoreCase))

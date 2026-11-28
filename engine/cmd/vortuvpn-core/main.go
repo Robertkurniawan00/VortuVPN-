@@ -805,7 +805,7 @@ func handleProbe(params map[string]any) ipc.ProbeResult {
 	}
 	target := net.JoinHostPort(host, fmt.Sprintf("%d", port))
 	t0 := time.Now()
-	c, err := net.DialTimeout("tcp", target, 4*time.Second)
+	c, err := net.DialTimeout("tcp4", target, 2500*time.Millisecond)
 	if err != nil {
 		return ipc.ProbeResult{TargetHost: target, Reachable: false, Error: err.Error()}
 	}

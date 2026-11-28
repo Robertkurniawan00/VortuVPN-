@@ -186,17 +186,19 @@ public static class VpnGateDirectoryService
 
         try
         {
-            using var tcp = new TcpClient();
+            var addrs = await System.Net.Dns.GetHostAddressesAsync(host, ct).ConfigureAwait(false);
+            var ip = addrs.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork) ?? addrs.FirstOrDefault();
+            if (ip is null) return null;
+
+            using var tcp = new TcpClient { NoDelay = true };
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
             linked.CancelAfter(timeoutMs);
 
-            var sw = Stopwatch.StartNew();
-            await tcp.ConnectAsync(host, port, linked.Token).ConfigureAwait(false);
-            sw.Stop();
-            double connectRttMs = Math.Max(1.0, Math.Round(sw.Elapsed.TotalMilliseconds, 0));
+            await tcp.ConnectAsync(ip, port, linked.Token).ConfigureAwait(false);
 
-            // Send OpenVPN TCP P_CONTROL_HARD_RESET_CLIENT_V2 (opcode 7 = 0x38) and verify server replies with SERVER_V2 (opcode 8) or SERVER_V1 (opcode 1).
-            // Filters out non-OpenVPN port 443 services (e.g. nginx/HTTPS) and stalled/dead OpenVPN daemons.
+            // Send OpenVPN TCP P_CONTROL_HARD_RESET_CLIENT_V2 (opcode 7 = 0x38) and measure true daemon RTT
+            // until server replies with SERVER_V2 (opcode 8) or SERVER_V1 (opcode 1).
+            // Filters out non-OpenVPN port 443 services (e.g. nginx/HTTPS) and overloaded/stalled daemons.
             byte[] frame = new byte[16];
             frame[0] = 0x00;
             frame[1] = 0x0E; // 14-byte OpenVPN payload
@@ -204,6 +206,7 @@ public static class VpnGateDirectoryService
             RandomNumberGenerator.Fill(frame.AsSpan(3, 8));
 
             var stream = tcp.GetStream();
+            var daemonSw = Stopwatch.StartNew();
             await stream.WriteAsync(frame, linked.Token).ConfigureAwait(false);
             await stream.FlushAsync(linked.Token).ConfigureAwait(false);
 
@@ -220,10 +223,11 @@ public static class VpnGateDirectoryService
 
             byte[] firstByte = new byte[1];
             int got = await stream.ReadAsync(firstByte, linked.Token).ConfigureAwait(false);
+            daemonSw.Stop();
             if (got <= 0) return null;
 
             int opcode = firstByte[0] >> 3;
-            return (opcode == 8 || opcode == 1) ? connectRttMs : null; // P_CONTROL_HARD_RESET_SERVER_V2 or V1
+            return (opcode == 8 || opcode == 1) ? Math.Max(1.0, Math.Round(daemonSw.Elapsed.TotalMilliseconds, 0)) : null; // P_CONTROL_HARD_RESET_SERVER_V2 or V1
         }
         catch
         {
@@ -240,11 +244,15 @@ public static class VpnGateDirectoryService
 
         try
         {
-            var sw = Stopwatch.StartNew();
-            using var tcp = new TcpClient();
+            var addrs = await System.Net.Dns.GetHostAddressesAsync(host, ct).ConfigureAwait(false);
+            var ip = addrs.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork) ?? addrs.FirstOrDefault();
+            if (ip is null) return null;
+
+            using var tcp = new TcpClient { NoDelay = true };
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
             linked.CancelAfter(timeoutMs);
-            await tcp.ConnectAsync(host, port, linked.Token).ConfigureAwait(false);
+            var sw = Stopwatch.StartNew();
+            await tcp.ConnectAsync(ip, port, linked.Token).ConfigureAwait(false);
             sw.Stop();
             return Math.Max(1.0, Math.Round(sw.Elapsed.TotalMilliseconds, 0));
         }
@@ -252,6 +260,25 @@ public static class VpnGateDirectoryService
         {
             return null;
         }
+    }
+
+    public static async Task<double?> ProbeOpenVpnUdpDaemonAsync(string endpoint, string ovpnConfig, int timeoutMs = 2200, CancellationToken ct = default)
+    {
+        var remotes = new List<string> { endpoint };
+        if (!string.IsNullOrEmpty(ovpnConfig))
+        {
+            foreach (var r in OpenVpnConfigParser.ExtractRemotes(ovpnConfig))
+            {
+                if (!remotes.Contains(r, StringComparer.OrdinalIgnoreCase))
+                    remotes.Add(r);
+            }
+        }
+        foreach (var ep in remotes)
+        {
+            var rtt = await ProbeOpenVpnUdpDaemonAsync(ep, timeoutMs, ct).ConfigureAwait(false);
+            if (rtt.HasValue) return rtt;
+        }
+        return null;
     }
 
     public static async Task<double?> ProbeOpenVpnUdpDaemonAsync(string endpoint, int timeoutMs = 2200, CancellationToken ct = default)

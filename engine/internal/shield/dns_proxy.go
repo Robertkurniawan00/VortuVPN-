@@ -56,7 +56,7 @@ func StartDnsProxyWithUpstreams(listenAddr string, upstreamHostPorts []string, b
 		pc:        pc,
 		upstreams: upstreams,
 		bl:        bl,
-		sem:       make(chan struct{}, 64),
+		sem:       make(chan struct{}, 128),
 	}
 	go dp.serveLoop()
 	return dp, nil
@@ -126,6 +126,13 @@ func (dp *DnsProxy) handleQuery(pkt []byte, clientAddr net.Addr) {
 			rn, rErr := conn.Read(respBuf)
 			if rErr == nil && rn >= 12 {
 				_ = conn.Close()
+				// Retry via TCP when upstream sets the DNS TC (Truncated) bit so multi-record CDN / HTTPS RR replies succeed.
+				if (respBuf[2] & 0x02) != 0 {
+					if tcpResp := forwardDnsTCP(upstream, pkt); len(tcpResp) >= 12 {
+						_, _ = dp.pc.WriteTo(tcpResp, clientAddr)
+						return
+					}
+				}
 				_, _ = dp.pc.WriteTo(respBuf[:rn], clientAddr)
 				return
 			}
@@ -134,6 +141,52 @@ func (dp *DnsProxy) handleQuery(pkt []byte, clientAddr net.Addr) {
 	}
 
 	_, _ = dp.pc.WriteTo(BuildServFailResponse(pkt, endOffset), clientAddr)
+}
+
+func forwardDnsTCP(upstream string, pkt []byte) []byte {
+	if len(pkt) == 0 || len(pkt) > 65535 {
+		return nil
+	}
+	conn, err := net.DialTimeout("tcp", upstream, 1800*time.Millisecond)
+	if err != nil {
+		return nil
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(2500 * time.Millisecond))
+
+	msg := make([]byte, 2+len(pkt))
+	msg[0] = byte(len(pkt) >> 8)
+	msg[1] = byte(len(pkt))
+	copy(msg[2:], pkt)
+	if _, err := conn.Write(msg); err != nil {
+		return nil
+	}
+
+	var lenHdr [2]byte
+	for off := 0; off < 2; {
+		n, err := conn.Read(lenHdr[off:])
+		if n > 0 {
+			off += n
+		}
+		if err != nil {
+			return nil
+		}
+	}
+	respLen := (int(lenHdr[0]) << 8) | int(lenHdr[1])
+	if respLen < 12 || respLen > 65535 {
+		return nil
+	}
+	out := make([]byte, respLen)
+	for off := 0; off < respLen; {
+		n, err := conn.Read(out[off:])
+		if n > 0 {
+			off += n
+		}
+		if err != nil {
+			return nil
+		}
+	}
+	return out
 }
 
 // ParseFirstQuestionName parses the QNAME from DNS question #1 (offset 12) and returns

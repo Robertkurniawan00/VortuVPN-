@@ -781,6 +781,11 @@ func (r *Runner) applyBypassRoutesAndFindLuid(tunCIDR string, bypassCIDRs []stri
 			ipif.DadTransmits = 0
 			ipif.UseAutomaticMetric = false
 			ipif.Metric = 0
+			// Align IPv4 interface MTU with OpenVPN mssfix (1360) so QUIC/HTTP3 UDP packets
+			// and large TLS records do not blackhole inside encapsulated tunnels.
+			if ipif.NLMTU == 0 || ipif.NLMTU > 1360 {
+				ipif.NLMTU = 1360
+			}
 			_ = ipif.Set()
 		}
 	}

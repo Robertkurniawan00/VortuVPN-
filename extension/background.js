@@ -388,15 +388,24 @@ async function fetchExtCountryCandidates(countryCode) {
       fetchJsonWithTimeout(`https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/countries/${c}/data.json`, {}, 7000)
     );
     const settled = await Promise.all(fetches);
+    const countryBuckets = [];
     for (let i = 0; i < settled.length; i++) {
       const r = settled[i];
       if (r.ok && Array.isArray(r.data)) {
         hadSuccessfulSource = true;
         const s5 = r.data.filter((x) => x.protocol === "socks5").slice(0, 4);
         const httpsList = r.data.filter((x) => x.protocol === "https").slice(0, 2);
-        rawList.push(...s5, ...httpsList);
+        countryBuckets.push([...s5, ...httpsList]);
       } else if (r.error) {
         lastError = r.error;
+      }
+    }
+    // Round-robin interleave across countries so global fastest race tests multiple regions first
+    for (let slot = 0; slot < 6; slot++) {
+      for (const bucket of countryBuckets) {
+        if (slot < bucket.length) {
+          rawList.push(bucket[slot]);
+        }
       }
     }
     if (rawList.length === 0) {
@@ -500,9 +509,11 @@ async function fetchExtCountryCandidates(countryCode) {
   return { candidates: normalized, hadSuccessfulSource, lastError };
 }
 
-// Probe active chrome.proxy configuration through real HTTPS traffic
-async function probeCurrentProxyEgress(timeoutMs = 2300) {
-  const t0 = Date.now();
+// Probe active chrome.proxy configuration through real multi-CDN HTTPS traffic & DNS resolution
+async function probeCurrentProxyEgress(timeoutMs = 2800) {
+  let detectedIp = "";
+  let detectedCountry = "";
+
   const ctrl1 = new AbortController();
   const timer1 = setTimeout(() => ctrl1.abort(), timeoutMs);
   try {
@@ -512,43 +523,61 @@ async function probeCurrentProxyEgress(timeoutMs = 2300) {
       const ipMatch = txt.match(/^ip=(.+)$/m);
       const locMatch = txt.match(/^loc=(.+)$/m);
       if (ipMatch) {
-        return {
-          ok: true,
-          ip: ipMatch[1].trim(),
-          country: locMatch ? locMatch[1].trim().toLowerCase() : "",
-          latencyMs: Math.max(1, Date.now() - t0)
-        };
+        detectedIp = ipMatch[1].trim();
+        detectedCountry = locMatch ? locMatch[1].trim().toLowerCase() : "";
       }
     }
   } catch {
-    // Try ipify fallback
+    // Try ipify fallback below
   } finally {
     clearTimeout(timer1);
   }
 
-  const t1 = Date.now();
-  const ctrl2 = new AbortController();
-  const timer2 = setTimeout(() => ctrl2.abort(), timeoutMs);
-  try {
-    const res2 = await fetch("https://api.ipify.org?format=json", { cache: "no-store", signal: ctrl2.signal });
-    if (res2.ok) {
-      const d = await res2.json();
-      if (d && d.ip) {
-        return {
-          ok: true,
-          ip: String(d.ip).trim(),
-          country: "",
-          latencyMs: Math.max(1, Date.now() - t1)
-        };
+  if (!detectedIp) {
+    const ctrl2 = new AbortController();
+    const timer2 = setTimeout(() => ctrl2.abort(), timeoutMs);
+    try {
+      const res2 = await fetch("https://api.ipify.org?format=json", { cache: "no-store", signal: ctrl2.signal });
+      if (res2.ok) {
+        const d = await res2.json();
+        if (d && d.ip) {
+          detectedIp = String(d.ip).trim();
+        }
       }
+    } catch {
+      // Dead or blocked
+    } finally {
+      clearTimeout(timer2);
     }
-  } catch {
-    // Dead or blocked
-  } finally {
-    clearTimeout(timer2);
   }
 
-  return { ok: false };
+  if (!detectedIp) {
+    return { ok: false };
+  }
+
+  // Verify real domain DNS resolution + TLS SNI + CDN reachability (rejects broken/1-packet-only relays)
+  // and measure true warm HTTPS round-trip latency.
+  const ctrlCdn = new AbortController();
+  const timerCdn = setTimeout(() => ctrlCdn.abort(), Math.min(timeoutMs, 2600));
+  const tWarm = Date.now();
+  try {
+    await fetch("https://www.gstatic.com/generate_204", {
+      mode: "no-cors",
+      cache: "no-store",
+      signal: ctrlCdn.signal
+    });
+    const warmLatencyMs = Math.max(1, Date.now() - tWarm);
+    return {
+      ok: true,
+      ip: detectedIp,
+      country: detectedCountry,
+      latencyMs: warmLatencyMs
+    };
+  } catch {
+    return { ok: false };
+  } finally {
+    clearTimeout(timerCdn);
+  }
 }
 
 async function connectExtensionOnlyCountry(countryCode, excludeCurrent = false) {
@@ -586,48 +615,73 @@ async function connectExtensionOnlyCountry(countryCode, excludeCurrent = false) 
     return { success: false, error: errMsg };
   }
 
-  const maxTry = Math.min(candidates.length, 14);
+  const maxTry = Math.min(candidates.length, 15);
+  const benchTarget = countryCode === "auto" ? 4 : 3;
+  const reachable = [];
+  let lastAppliedKey = "";
+
   for (let i = 0; i < maxTry; i++) {
     if (mySeq !== extConnectSeq) {
       return { success: false, cancelled: true };
     }
     const cand = candidates[i];
-    await saveState({ extStatusText: `Verifying ${countryMeta.name} (${i + 1}/${maxTry})...` });
+    const progressTag = reachable.length > 0 ? ` · ${reachable.length} live` : "";
+    await saveState({ extStatusText: `Benchmarking ${countryMeta.name} (${i + 1}/${maxTry}${progressTag})...` });
 
     const pac = buildPacScript(cand, !!state.bypassLan, getCombinedBypass(state, null));
     const setRes = await setProxyConfigAsync({ mode: "pac_script", pacScript: { data: pac } });
     if (!setRes.ok) continue;
+    lastAppliedKey = `${cand.scheme}://${cand.host}:${cand.port}`;
 
-    const probe = await probeCurrentProxyEgress(2800);
+    const probe = await probeCurrentProxyEgress(2600);
     if (mySeq !== extConnectSeq) {
       return { success: false, cancelled: true };
     }
 
     if (probe.ok) {
-      const activeExtProxy = {
-        scheme: cand.scheme,
-        host: cand.host,
-        port: cand.port,
-        country: (probe.country || cand.country || countryCode).toLowerCase(),
-        ip: probe.ip || cand.host,
-        latencyMs: probe.latencyMs
-      };
-      const nextState = {
-        ...state,
-        mode: "extension",
-        connected: true,
-        selectedExtCountry: countryCode,
-        activeExtProxy,
-        extBusy: false,
-        extStatusText: ""
-      };
-      await saveState(nextState);
-      await applyProxySettings(nextState, null);
-      await applyPrivacySettings(nextState, false);
-      return { success: true, activeExtProxy };
+      reachable.push({ cand, probe });
+      if (reachable.length >= benchTarget) {
+        break;
+      }
+      // Fast-path once we compared >= 2 working nodes and already found a sub-180ms relay
+      if (reachable.length >= 2 && reachable.some((r) => r.probe.latencyMs <= 180)) {
+        break;
+      }
+    } else {
+      markProxyDead(cand.host, cand.port);
+    }
+  }
+
+  if (reachable.length > 0) {
+    reachable.sort((a, b) => a.probe.latencyMs - b.probe.latencyMs);
+    const best = reachable[0];
+    const winnerKey = `${best.cand.scheme}://${best.cand.host}:${best.cand.port}`;
+    if (winnerKey !== lastAppliedKey) {
+      const winnerPac = buildPacScript(best.cand, !!state.bypassLan, getCombinedBypass(state, null));
+      await setProxyConfigAsync({ mode: "pac_script", pacScript: { data: winnerPac } });
     }
 
-    markProxyDead(cand.host, cand.port);
+    const activeExtProxy = {
+      scheme: best.cand.scheme,
+      host: best.cand.host,
+      port: best.cand.port,
+      country: (best.probe.country || best.cand.country || countryCode).toLowerCase(),
+      ip: best.probe.ip || best.cand.host,
+      latencyMs: best.probe.latencyMs
+    };
+    const nextState = {
+      ...state,
+      mode: "extension",
+      connected: true,
+      selectedExtCountry: countryCode,
+      activeExtProxy,
+      extBusy: false,
+      extStatusText: ""
+    };
+    await saveState(nextState);
+    await applyProxySettings(nextState, null);
+    await applyPrivacySettings(nextState, false);
+    return { success: true, activeExtProxy };
   }
 
   await setProxyConfigAsync({ mode: "direct" });

@@ -409,29 +409,30 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   async function measurePing() {
     txtPing.textContent = "...";
-    if (btnModeDesktop.classList.contains("active")) {
-      for (const host of ["8.8.8.8", "1.1.1.1"]) {
-        try {
-          const bridgeRes = await fetchWithTimeout(`http://127.0.0.1:10809/api/probe?host=${host}`, { cache: "no-store" }, 3000);
-          if (bridgeRes.ok) {
-            const probe = await bridgeRes.json();
-            if (probe && probe.reachable) {
-              txtPing.textContent = `${probe.latency_ms.toFixed(1)} ms`;
-              return;
-            }
-          }
-        } catch {
-          // Try fallback
-        }
+    const probes = [];
+    const probeUrl = "https://www.gstatic.com/generate_204";
+    try {
+      // Request 1 warms TCP/TLS/proxy path; requests 2 & 3 measure true warm browser-path RTT
+      await fetchWithTimeout(probeUrl, { mode: "no-cors", cache: "no-store" }, 3200);
+      for (let i = 0; i < 2; i++) {
+        const start = performance.now();
+        await fetchWithTimeout(`${probeUrl}?_t=${Date.now()}_${i}`, { mode: "no-cors", cache: "no-store" }, 2800);
+        probes.push(Math.max(1, Math.round(performance.now() - start)));
       }
+      txtPing.textContent = `${Math.min(...probes)} ms`;
+      return;
+    } catch {
+      // Try secondary Cloudflare edge trace before reporting Timeout
     }
 
-    const start = performance.now();
     try {
-      await fetchWithTimeout("https://www.gstatic.com/generate_204", { mode: "no-cors", cache: "no-store" }, 3000);
-      txtPing.textContent = `${Math.round(performance.now() - start)} ms`;
+      await fetchWithTimeout("https://1.1.1.1/cdn-cgi/trace", { cache: "no-store" }, 3000);
+      const start = performance.now();
+      await fetchWithTimeout("https://1.1.1.1/cdn-cgi/trace", { cache: "no-store" }, 2800);
+      txtPing.textContent = `${Math.max(1, Math.round(performance.now() - start))} ms`;
     } catch {
-      txtPing.textContent = "-- ms";
+      const isProxyActive = !!(latestStateSnapshot && latestStateSnapshot.connected);
+      txtPing.textContent = isProxyActive ? "Timeout" : "-- ms";
     }
   }
 
